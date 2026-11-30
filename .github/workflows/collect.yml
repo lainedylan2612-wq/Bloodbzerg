@@ -4,7 +4,13 @@ on:
   schedule:
     # minutes décalées : GitHub retarde/saute souvent les créneaux pile (:00, :20, :40)
     - cron: "7,27,47 * * * *"
-  workflow_dispatch:          # bouton "Run workflow" pour lancer à la main
+  # bouton "Run workflow" + déclenchement externe par cron-job.org (toutes les 15 min)
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Republier le site même sans nouvelles données"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # pousser la branche data
@@ -13,7 +19,7 @@ permissions:
 
 concurrency:
   group: collecte
-  cancel-in-progress: false
+  cancel-in-progress: false   # un seul passage à la fois, les autres attendent
 
 env:
   BZ_REGION: eu
@@ -51,7 +57,7 @@ jobs:
         env:
           BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
           BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
-        run: python cloud_run.py ${{ github.event_name == 'workflow_dispatch' && '--force-export' || '' }}
+        run: python cloud_run.py ${{ inputs.force && '--force-export' || '' }}
 
       - name: Sauvegarder la base sur la branche data
         if: steps.run.outputs.changed == 'true'
