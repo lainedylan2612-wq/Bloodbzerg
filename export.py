@@ -69,7 +69,7 @@ def export(out: Path, db=None):
                 e["i"] = [i["name"], i["quality"], i["icon"]] if i else [None, None, None]
             dump(out / "api" / "items" / ah / f"{b}.json", items)
 
-        lua_houses.append((h, board))
+        lua_houses.append((h, board, addon_history(con, ah, board["ts"])))
 
     write_lua(out / "Data.lua", lua_houses)
     con.close()
@@ -80,11 +80,51 @@ def lua_str(s):
     return '"' + str(s or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
 
 
+ADDON_HISTORY_DAYS = 30
+ADDON_FINE_DAYS = 7      # 7 derniers jours : un point toutes les 6 h ; avant : un point par jour
+
+
+def b36(n):
+    n = int(n)
+    s = ""
+    while True:
+        n, r = divmod(n, 36)
+        s = "0123456789abcdefghijklmnopqrstuvwxyz"[r] + s
+        if not n:
+            return s
+
+
+def addon_history(con, ah, now):
+    """Historique compact par objet : "age:min:med;age:min:med;..." en base 36, du plus ancien au plus récent.
+    age = heures avant `now` ; `:med` est omis quand médiane == min."""
+    pts = defaultdict(dict)  # item -> bucket -> [ts_max, min, [medianes]]
+    fine_since = now - ADDON_FINE_DAYS * 86400
+    for iid, ts, mn, med in con.execute(
+            """SELECT item_id, ts, min_unit, median_unit FROM item_stats
+               WHERE ah_key=? AND ts>=? AND min_unit>0 ORDER BY ts""", (ah, now - ADDON_HISTORY_DAYS * 86400)):
+        step = 21600 if ts >= fine_since else 86400
+        p = pts[iid].setdefault((step, ts // step), [ts, mn, []])
+        p[0], p[1] = ts, min(p[1], mn)
+        if med:
+            p[2].append(med)
+    hist = {}
+    for iid, buckets in pts.items():
+        if len(buckets) < 2:
+            continue
+        out = []
+        for ts, mn, meds in sorted(buckets.values()):
+            med = round(sum(meds) / len(meds)) if meds else mn
+            out.append(f"{b36(round((now - ts) / 3600))}:{b36(mn)}" + (f":{b36(med)}" if med != mn else ""))
+        hist[iid] = ";".join(out)
+    return hist
+
+
 def write_lua(path: Path, houses):
-    """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h}."""
+    """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h},
+    plus l'historique des prix (hist) pour la fenêtre de courbe (Alt+clic)."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
              f"  generated = {int(time.time())},", "  houses = {"]
-    for h, board in houses:
+    for h, board, hist in houses:
         name = h["name"] or ""
         faction = "Horde" if "Horde" in name else "Alliance" if "Alliance" in name else "Neutral"
         lines.append(f"    [{lua_str(h['key'])}] = {{ name = {lua_str(name)}, faction = {lua_str(faction)}, "
@@ -92,6 +132,9 @@ def write_lua(path: Path, houses):
         for r in board["rows"]:
             vals = [r["min"], r["med"], round(r["med7"]) if r["med7"] else None, r["sold24"], r["min_prev"]]
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")
+        lines.append("    }, hist = {")
+        for iid in sorted(hist):
+            lines.append(f'      [{iid}]="{hist[iid]}",')
         lines.append("    } },")
     lines += ["  },", "}", ""]
     path.write_text("\n".join(lines), encoding="utf-8")

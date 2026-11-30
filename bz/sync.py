@@ -1,4 +1,5 @@
 """Installe l'addon et télécharge les dernières données (Data.lua) depuis GitHub Pages."""
+import gzip
 import json
 import os
 import shutil
@@ -50,9 +51,11 @@ def wow_path():
 
 
 def fetch(url, timeout=60):
-    req = urllib.request.Request(url, headers={"User-Agent": "BZ-Terminal-Sync", "Cache-Control": "no-cache"})
+    req = urllib.request.Request(url, headers={"User-Agent": "BZ-Terminal-Sync", "Cache-Control": "no-cache",
+                                               "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        body = r.read()
+        return gzip.decompress(body) if r.headers.get("Content-Encoding") == "gzip" else body
 
 
 def run(log=print, wow=None):
@@ -70,14 +73,23 @@ def run(log=print, wow=None):
         log(f"Addon installé dans {dest}")
 
     meta = json.loads(fetch(SITE_URL + "api/meta.json"))
-    data = fetch(SITE_URL + "Data.lua", timeout=120)
-    tmp = dest / "Data.lua.tmp"
-    tmp.write_bytes(data)
-    os.replace(tmp, dest / "Data.lua")
-
     h = (meta.get("houses") or [{}])[0]
     ts = h.get("last_ts")
     when = time.strftime("%d/%m %H:%M", time.localtime(ts)) if ts else "?"
+
+    # ne retélécharge Data.lua (plusieurs Mo) que si GitHub a publié une nouvelle version
+    stamp = dest / "Data.version"
+    version = str(meta.get("generated", ""))
+    if not fresh and (dest / "Data.lua").exists() and stamp.exists() and stamp.read_text() == version:
+        log(f"Déjà à jour (HV du {when}).")
+        return meta
+
+    data = fetch(SITE_URL + "Data.lua", timeout=180)
+    tmp = dest / "Data.lua.tmp"
+    tmp.write_bytes(data)
+    os.replace(tmp, dest / "Data.lua")
+    stamp.write_text(version)
+
     log(f"Données à jour (HV du {when}, {len(data) // 1024} Ko)."
         + ("  Lance le jeu : l'addon est prêt." if fresh else "  En jeu : /reload"))
     return meta

@@ -71,6 +71,9 @@ local function addPrices(tooltip, itemID)
   if mn and med7 and med7 > 0 and mn <= med7 * DEAL_RATIO then
     tooltip:AddLine(format("%sAffaire : %d%% sous la médiane 7j|r", GREEN, floor((1 - mn / med7) * 100 + 0.5)))
   end
+  if house.hist and house.hist[itemID] then
+    tooltip:AddLine(GREY .. "Alt+clic : courbe des prix|r")
+  end
   tooltip:Show()
 end
 
@@ -136,10 +139,261 @@ local function deals()
   end
 end
 
+-- ===== Fenêtre « courbe des prix » (Alt+clic sur un objet, ou /bz h [objet]) =====
+local HW, HH = 470, 300                      -- taille de la fenêtre
+local PL, PR, PT, PB = 78, 16, 64, 30         -- marges du graphique dans la fenêtre
+local CW, CH = HW - PL - PR, HH - PT - PB     -- taille du graphique
+local C_MIN, C_MED = { 1, 0.63, 0.16, 1 }, { 0.45, 0.65, 1, 0.9 }
+local hist
+
+-- BZT_DATA.houses[k].hist[id] = "age:min:med;..." (base 36, age en heures, du plus ancien au plus récent)
+local function parseHistory(h, id)
+  local s = h.hist and h.hist[id]
+  if not s then return nil end
+  local pts = {}
+  for age, mn, med in s:gmatch("(%w+):(%w+):?(%w*)") do
+    local m = tonumber(mn, 36)
+    pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m }
+  end
+  return pts
+end
+
+local function chartLine(f, n)
+  local l = f.lines[n]
+  if not l then
+    if f.chart.CreateLine then
+      l = f.chart:CreateLine(nil, "ARTWORK")
+      l:SetThickness(2)
+    else -- client sans lignes : on dessine des points
+      l = f.chart:CreateTexture(nil, "ARTWORK")
+      l:SetSize(3, 3)
+    end
+    f.lines[n] = l
+  end
+  l:Show()
+  return l
+end
+
+local function drawSeries(f, pts, key, color, n)
+  for i = 1, #pts do
+    local x, y = f.sx(pts[i].t), f.sy(pts[i][key])
+    if f.chart.CreateLine then
+      if i > 1 then
+        n = n + 1
+        local l = chartLine(f, n)
+        l:SetColorTexture(unpack(color))
+        l:SetStartPoint("BOTTOMLEFT", f.chart, f.sx(pts[i - 1].t), f.sy(pts[i - 1][key]))
+        l:SetEndPoint("BOTTOMLEFT", f.chart, x, y)
+      end
+    else
+      n = n + 1
+      local l = chartLine(f, n)
+      l:SetColorTexture(unpack(color))
+      l:ClearAllPoints()
+      l:SetPoint("CENTER", f.chart, "BOTTOMLEFT", x, y)
+    end
+  end
+  return n
+end
+
+local function pointText(p)
+  return format("%s   |cffffa028min|r %s   |cff73a6ffméd.|r %s", date("%d/%m %Hh", p.t), money(p.min), money(p.med))
+end
+
+local function renderHistory(f, days)
+  f.days = days
+  f.b7:SetEnabled(days ~= 7)
+  f.b30:SetEnabled(days ~= 30)
+  for _, l in ipairs(f.lines) do l:Hide() end
+  f.cursor:Hide()
+
+  local shown, tmin = {}, house.ts - days * 86400
+  for _, p in ipairs(f.pts) do
+    if p.t >= tmin then shown[#shown + 1] = p end
+  end
+  f.view = shown
+  local ok = #shown >= 2
+  for _, w in ipairs(f.axis) do w:SetShown(ok) end
+  if not ok then
+    f.info:SetText(GREY .. "Pas assez de points sur " .. days .. " jours.|r")
+    f.change:SetText("")
+    return
+  end
+
+  local lo, hi = math.huge, 0
+  for _, p in ipairs(shown) do
+    lo, hi = math.min(lo, p.min, p.med), math.max(hi, p.min, p.med)
+  end
+  local pad = (hi - lo) * 0.08
+  if pad == 0 then pad = math.max(1, hi * 0.1) end
+  lo, hi = math.max(0, lo - pad), hi + pad
+  local t0, t1 = shown[1].t, shown[#shown].t
+  f.sx = function(t) return (t - t0) / (t1 - t0) * CW end
+  f.sy = function(v) return (v - lo) / (hi - lo) * CH end
+
+  for i, label in ipairs(f.ylabels) do -- 4 graduations de prix
+    label:SetText(money(floor(lo + (hi - lo) * (i - 1) / 3 + 0.5)))
+  end
+  for i, label in ipairs(f.xlabels) do -- 3 dates
+    label:SetText(date(days <= 7 and "%d/%m %Hh" or "%d/%m", t0 + (t1 - t0) * (i - 1) / 2))
+  end
+
+  local n = drawSeries(f, shown, "med", C_MED, 0)
+  drawSeries(f, shown, "min", C_MIN, n)
+
+  local first, last = shown[1].min, shown[#shown].min
+  local p = (last / first - 1) * 100
+  f.change:SetText(format("Prix min sur %d j : %s%+.1f%%|r", days, p >= 0 and GREEN or RED, p))
+  f.info:SetText(pointText(shown[#shown]))
+end
+
+local function createHistory()
+  local f = CreateFrame("Frame", "BZTerminalHistory", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+  f:SetSize(HW, HH)
+  f:SetPoint("CENTER")
+  f:SetFrameStrata("DIALOG")
+  f:SetClampedToScreen(true)
+  f:SetMovable(true)
+  f:EnableMouse(true)
+  f:RegisterForDrag("LeftButton")
+  f:SetScript("OnDragStart", f.StartMoving)
+  f:SetScript("OnDragStop", f.StopMovingOrSizing)
+  if f.SetBackdrop then
+    f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                    edgeSize = 14, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+    f:SetBackdropColor(0.03, 0.03, 0.03, 0.95)
+    f:SetBackdropBorderColor(1, 0.63, 0.16, 0.9)
+  end
+  tinsert(UISpecialFrames, "BZTerminalHistory") -- Échap ferme la fenêtre
+
+  CreateFrame("Button", nil, f, "UIPanelCloseButton"):SetPoint("TOPRIGHT", 2, 2)
+
+  f.icon = f:CreateTexture(nil, "ARTWORK")
+  f.icon:SetSize(30, 30)
+  f.icon:SetPoint("TOPLEFT", 12, -12)
+  f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  f.title:SetPoint("TOPLEFT", f.icon, "TOPRIGHT", 8, 0)
+  f.title:SetPoint("RIGHT", f, "RIGHT", -130, 0)
+  f.title:SetJustifyH("LEFT")
+  f.change = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  f.change:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -3)
+
+  f.b30 = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  f.b30:SetSize(46, 20)
+  f.b30:SetPoint("TOPRIGHT", -32, -12)
+  f.b30:SetText("30 j")
+  f.b30:SetScript("OnClick", function() renderHistory(f, 30) end)
+  f.b7 = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  f.b7:SetSize(46, 20)
+  f.b7:SetPoint("RIGHT", f.b30, "LEFT", -4, 0)
+  f.b7:SetText("7 j")
+  f.b7:SetScript("OnClick", function() renderHistory(f, 7) end)
+
+  local c = CreateFrame("Frame", nil, f)
+  c:SetPoint("TOPLEFT", PL, -PT)
+  c:SetSize(CW, CH)
+  local bg = c:CreateTexture(nil, "BACKGROUND")
+  bg:SetAllPoints()
+  bg:SetColorTexture(1, 1, 1, 0.03)
+  f.chart, f.lines, f.axis, f.ylabels, f.xlabels = c, {}, {}, {}, {}
+
+  for i = 1, 4 do -- lignes de repère horizontales + prix
+    local y = CH * (i - 1) / 3
+    local g = c:CreateTexture(nil, "BORDER")
+    g:SetColorTexture(1, 1, 1, 0.08)
+    g:SetSize(CW, 1)
+    g:SetPoint("BOTTOMLEFT", 0, y)
+    local label = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    label:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, y)
+    label:SetJustifyH("RIGHT")
+    f.ylabels[i] = label
+    f.axis[#f.axis + 1], f.axis[#f.axis + 2] = g, label
+  end
+  for i = 1, 3 do -- dates
+    local label = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    label:SetPoint(i == 1 and "TOPLEFT" or i == 2 and "TOP" or "TOPRIGHT", c,
+                   i == 1 and "BOTTOMLEFT" or i == 2 and "BOTTOM" or "BOTTOMRIGHT", 0, -5)
+    f.xlabels[i] = label
+    f.axis[#f.axis + 1] = label
+  end
+
+  f.legend = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  f.legend:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 5)
+  f.legend:SetText("|cffffa028—|r Prix min   |cff73a6ff—|r Médiane")
+  f.info = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  f.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
+
+  f.cursor = c:CreateTexture(nil, "OVERLAY") -- repère vertical au survol
+  f.cursor:SetColorTexture(1, 1, 1, 0.35)
+  f.cursor:SetSize(1, CH)
+  c:SetScript("OnUpdate", function(self)
+    local shown = f.view
+    if not shown or #shown < 2 or not self:GetLeft() then return end
+    if not self:IsMouseOver() then
+      if f.cursor:IsShown() then
+        f.cursor:Hide()
+        f.info:SetText(pointText(shown[#shown]))
+      end
+      return
+    end
+    local x = GetCursorPosition() / self:GetEffectiveScale() - self:GetLeft()
+    local best, bd = shown[1], math.huge
+    for _, p in ipairs(shown) do
+      local d = math.abs(f.sx(p.t) - x)
+      if d < bd then best, bd = p, d end
+    end
+    f.cursor:ClearAllPoints()
+    f.cursor:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", f.sx(best.t), 0)
+    f.cursor:Show()
+    f.info:SetText(pointText(best))
+  end)
+  f:Hide()
+  return f
+end
+
+local function showHistory(id, link)
+  house = house or pickHouse()
+  if not house then return status() end
+  local pts = parseHistory(house, id)
+  if not pts or #pts < 2 then
+    print(TITLE .. " : pas encore d'historique pour " .. (link or itemLabel(id)) .. ".")
+    return
+  end
+  hist = hist or createHistory()
+  hist.pts = pts
+  local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+  local _, ilink, _, _, _, _, _, _, _, tex = getInfo(id)
+  hist.title:SetText(ilink or link or ("Objet #" .. id))
+  hist.icon:SetTexture(tex or (GetItemIcon and GetItemIcon(id)) or "Interface\\Icons\\INV_Misc_QuestionMark")
+  local recent = 0
+  for _, p in ipairs(pts) do
+    if p.t >= house.ts - 7 * 86400 then recent = recent + 1 end
+  end
+  renderHistory(hist, recent >= 2 and 7 or 30)
+  hist:Show()
+end
+
+-- Alt+clic sur un objet (sacs, banque, lien dans le chat, HV, butin…)
+if HandleModifiedItemClick then
+  hooksecurefunc("HandleModifiedItemClick", function(link)
+    if type(link) ~= "string" or not IsAltKeyDown() or IsShiftKeyDown() or IsControlKeyDown() then return end
+    local id = tonumber(link:match("item:(%d+)"))
+    if id then showHistory(id, link) end
+  end)
+end
+
 SLASH_BZTERMINAL1 = "/bz"
 SlashCmdList.BZTERMINAL = function(msg)
-  msg = (msg or ""):lower()
-  if msg:find("^aff") or msg == "deals" then deals() else status() end
+  msg = msg or ""
+  local cmd = msg:lower()
+  if cmd:find("^aff") or cmd == "deals" then
+    deals()
+  elseif cmd:find("^h") then -- /bz h [lien d'objet ou numéro]
+    local id = tonumber(msg:match("item:(%d+)") or msg:match("(%d+)"))
+    if id then showHistory(id) else print(TITLE .. " : /bz h suivi d'un objet (Maj+clic pour insérer le lien).") end
+  else
+    status()
+  end
 end
 
 local f = CreateFrame("Frame")
