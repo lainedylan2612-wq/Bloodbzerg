@@ -43,14 +43,29 @@ jobs:
           python-version: "3.12"
 
       - name: Récupérer la base depuis la branche data
+        # Si la branche data existe mais ne peut pas être lue, on ARRÊTE tout :
+        # repartir d'une base vide écraserait l'historique (incident du 02/12).
         run: |
           mkdir -p data
-          if git fetch --depth=1 origin data 2>/dev/null; then
-            git show FETCH_HEAD:auctions.db.gz | gunzip > data/auctions.db
-            ls -lh data/auctions.db
-          else
+          set +e
+          git ls-remote --exit-code --heads origin data > /dev/null
+          code=$?
+          set -e
+          if [ "$code" = "2" ]; then
             echo "Pas encore de branche data : première collecte."
+            exit 0
           fi
+          for i in 1 2 3 4 5; do
+            if git fetch --depth=1 origin data && git show FETCH_HEAD:auctions.db.gz | gunzip > data/auctions.db \
+               && python -c "import sqlite3,sys; c=sqlite3.connect('data/auctions.db'); n=c.execute('select count(*) from snapshots').fetchone()[0]; print(n, 'scans'); sys.exit(n == 0)"; then
+              ls -lh data/auctions.db
+              exit 0
+            fi
+            echo "Lecture de la branche data échouée (essai $i), nouvel essai dans 20 s"
+            sleep 20
+          done
+          echo "::error::Impossible de lire la base sur la branche data : arrêt pour ne pas écraser l'historique."
+          exit 1
 
       - name: Collecte, compaction, export
         id: run
