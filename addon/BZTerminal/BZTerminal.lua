@@ -83,18 +83,27 @@ local function itemIDFromTooltip(tooltip, data)
   return link and tonumber(link:match("item:(%d+)"))
 end
 
+-- objet affiché dans l'infobulle survolée (pour Alt+clic n'importe où, y compris dans l'HV)
+local hoverID
+
+local function onItemTooltip(tooltip, id)
+  if tooltip == GameTooltip then hoverID = id end
+  addPrices(tooltip, id)
+end
+
 -- Accroche des infobulles : API moderne si disponible, sinon méthode classique
 if TooltipDataProcessor and Enum and Enum.TooltipDataType then
   TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
     if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip then return end
     if tooltip.IsForbidden and tooltip:IsForbidden() then return end
-    addPrices(tooltip, itemIDFromTooltip(tooltip, data))
+    onItemTooltip(tooltip, itemIDFromTooltip(tooltip, data))
   end)
 else
   for _, tt in ipairs({ GameTooltip, ItemRefTooltip }) do
-    tt:HookScript("OnTooltipSetItem", function(self) addPrices(self, itemIDFromTooltip(self)) end)
+    tt:HookScript("OnTooltipSetItem", function(self) onItemTooltip(self, itemIDFromTooltip(self)) end)
   end
 end
+GameTooltip:HookScript("OnHide", function() hoverID = nil end)
 
 -- Commandes : /bz  et  /bz affaires
 local function itemLabel(id)
@@ -373,12 +382,29 @@ local function showHistory(id, link)
   hist:Show()
 end
 
--- Alt+clic sur un objet (sacs, banque, lien dans le chat, HV, butin…)
+-- Alt+clic sur un objet. Deux déclencheurs (le premier arrivé gagne, l'autre est ignoré) :
+--  1. clic Alt n'importe où pendant qu'une infobulle d'objet est affichée (sacs, HV, métiers…)
+--  2. clic Alt « classique » du jeu (liens dans le chat, etc.)
+local lastID, lastAt = nil, 0
+
+local function altOpen(id, link)
+  if not id or not IsAltKeyDown() or IsShiftKeyDown() or IsControlKeyDown() then return end
+  local now = GetTime()
+  if id == lastID and now - lastAt < 0.5 then return end
+  lastID, lastAt = id, now
+  showHistory(id, link)
+end
+
+local mouse = CreateFrame("Frame")
+if pcall(mouse.RegisterEvent, mouse, "GLOBAL_MOUSE_DOWN") then
+  mouse:SetScript("OnEvent", function(_, _, button)
+    if button == "LeftButton" and hoverID and GameTooltip:IsShown() then altOpen(hoverID) end
+  end)
+end
+
 if HandleModifiedItemClick then
   hooksecurefunc("HandleModifiedItemClick", function(link)
-    if type(link) ~= "string" or not IsAltKeyDown() or IsShiftKeyDown() or IsControlKeyDown() then return end
-    local id = tonumber(link:match("item:(%d+)"))
-    if id then showHistory(id, link) end
+    if type(link) == "string" then altOpen(tonumber(link:match("item:(%d+)")), link) end
   end)
 end
 
