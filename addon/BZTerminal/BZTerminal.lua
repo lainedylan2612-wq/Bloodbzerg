@@ -48,32 +48,9 @@ local function addPrices(tooltip, itemID)
   house = house or pickHouse()
   if not house then return end
   local e = house.items[itemID]
-  if not e then
-    tooltip:AddDoubleLine(TITLE, GREY .. "pas en vente à l'HV|r")
-    tooltip:Show()
-    return
-  end
-  local mn, med7, sold, prev = e[1], e[3], e[4], e[5]
-
-  local chg = ""
-  if mn and prev and prev > 0 and mn ~= prev then
-    local p = (mn / prev - 1) * 100
-    chg = format("  %s%+.1f%%|r", p >= 0 and GREEN or RED, p)
-  end
-  tooltip:AddDoubleLine(TITLE, GREY .. "il y a " .. ageText(house.ts) .. "|r")
-  tooltip:AddDoubleLine("Prix min", money(mn) .. chg, 1, 1, 1, 1, 1, 1)
-  if med7 then
-    tooltip:AddDoubleLine("Médiane 7j", money(med7), 1, 1, 1, 1, 1, 1)
-  end
-  if sold and sold > 0 then
-    tooltip:AddDoubleLine("Ventes 24h (est.)", sold, 1, 1, 1, 1, 1, 1)
-  end
-  if mn and med7 and med7 > 0 and mn <= med7 * DEAL_RATIO then
-    tooltip:AddLine(format("%sAffaire : %d%% sous la médiane 7j|r", GREEN, floor((1 - mn / med7) * 100 + 0.5)))
-  end
-  if house.hist and house.hist[itemID] then
-    tooltip:AddLine(GREY .. "Alt+clic : courbe des prix|r")
-  end
+  if not e or not e[1] then return end -- pas en vente : rien dans l'infobulle
+  -- une seule ligne : le prix min actuel (détails : Alt+clic)
+  tooltip:AddDoubleLine(TITLE, money(e[1]), 1, 1, 1, 1, 1, 1)
   tooltip:Show()
 end
 
