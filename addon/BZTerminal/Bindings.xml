@@ -1,0 +1,5 @@
+<Bindings>
+  <Binding name="BZTERMINAL_TOGGLE" header="BZTERMINAL">
+    BZT_Toggle()
+  </Binding>
+</Bindings>

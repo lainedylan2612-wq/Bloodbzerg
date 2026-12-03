@@ -69,9 +69,16 @@ def export(out: Path, db=None):
                 e["i"] = [i["name"], i["quality"], i["icon"]] if i else [None, None, None]
             dump(out / "api" / "items" / ah / f"{b}.json", items)
 
+        board["min7"] = typical_min(con, ah, board["ts"])
         lua_houses.append((h, board, addon_history(con, ah, board["ts"])))
 
-    write_lua(out / "Data.lua", lua_houses)
+    ids = set()
+    for _, board, hist in lua_houses:
+        ids.update(r["id"] for r in board["rows"])
+        ids.update(hist)
+    names = {r[0]: (r[1], QUALITY.get(r[2], 1)) for r in con.execute("SELECT id, name, quality FROM items")
+             if r[0] in ids and r[1]}
+    write_lua(out / "Data.lua", lua_houses, names)
     con.close()
     return meta
 
@@ -92,6 +99,20 @@ def b36(n):
         s = "0123456789abcdefghijklmnopqrstuvwxyz"[r] + s
         if not n:
             return s
+
+
+def typical_min(con, ah, now, days=7):
+    """Prix min « habituel » : médiane des prix min relevés sur `days` jours (sert à repérer les affaires)."""
+    mins = defaultdict(list)
+    for iid, mn in con.execute("SELECT item_id, min_unit FROM item_stats WHERE ah_key=? AND ts>? AND min_unit>0",
+                               (ah, now - days * 86400)):
+        mins[iid].append(mn)
+    out = {}
+    for iid, v in mins.items():
+        v.sort()
+        n = len(v)
+        out[iid] = v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) // 2
+    return out
 
 
 def addon_history(con, ah, now):
@@ -119,18 +140,30 @@ def addon_history(con, ah, now):
     return hist
 
 
-def write_lua(path: Path, houses):
+QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDARY": 5, "ARTIFACT": 6,
+           "HEIRLOOM": 7}
+
+
+def write_lua(path: Path, houses, names=None):
     """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h},
-    plus l'historique des prix (hist) pour la fenêtre de courbe (Alt+clic)."""
+    l'historique des prix (hist) pour la courbe, et les noms {nom, qualité} pour la recherche."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
-             f"  generated = {int(time.time())},", "  houses = {"]
+             f"  generated = {int(time.time())},", "  names = {"]
+    for iid in sorted(names or {}):
+        name, q = names[iid]
+        lines.append(f"    [{iid}]={{{lua_str(name)},{q}}},")
+    lines += ["  },", "  houses = {"]
     for h, board, hist in houses:
         name = h["name"] or ""
         faction = "Horde" if "Horde" in name else "Alliance" if "Alliance" in name else "Neutral"
         lines.append(f"    [{lua_str(h['key'])}] = {{ name = {lua_str(name)}, faction = {lua_str(faction)}, "
                      f"ts = {board['ts']}, items = {{")
+        min7 = board.get("min7", {})
         for r in board["rows"]:
-            vals = [r["min"], r["med"], round(r["med7"]) if r["med7"] else None, r["sold24"], r["min_prev"]]
+            vals = [r["min"], r["med"], round(r["med7"]) if r["med7"] else None, r["sold24"], r["min_prev"],
+                    min7.get(r["id"])]
+            while vals and vals[-1] is None:  # pas de « nil » inutiles en fin de liste
+                vals.pop()
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")
         lines.append("    }, hist = {")
         for iid in sorted(hist):

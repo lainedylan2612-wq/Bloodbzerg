@@ -1,20 +1,26 @@
--- BZ Terminal : prix de l'HV dans les infobulles.
+-- BZ Terminal : prix de l'HV en jeu (infobulle + fenêtre de recherche avec courbe des prix).
 -- Données : BZT_DATA (Data.lua), régénéré toutes les heures par GitHub Actions et
--- téléchargé par le lanceur. Un /reload charge la dernière version.
+-- téléchargé par la tâche Windows. Un /reload charge la dernière version.
 --
--- BZT_DATA.houses[key] = { name, faction, ts, items = { [itemID] = {min, med, med7, sold24, minPrev} } }
--- (prix en pièces de cuivre, par unité)
+-- BZT_DATA.names[id]        = { nom, qualité }
+-- BZT_DATA.houses[key]      = { name, faction, ts, items = {...}, hist = {...} }
+--   items[id] = { min, médiane, médiane 7j, ventes 24h, min il y a 24h, prix min habituel 7j }  (cuivre/unité)
+--   hist[id]  = "age:min:med;..." (base 36, âge en heures, du plus ancien au plus récent)
 
 local TITLE = "|cffffa028BZ Terminal|r"
-local GREY, GREEN, RED = "|cff808080", "|cff3ddc84", "|cffff4d4d"
-local DEAL_RATIO = 0.7 -- prix min <= 70 % de la médiane 7j => affaire
+local GREY, GREEN, RED, AMBER = "|cff808080", "|cff3ddc84", "|cffff4d4d", "|cffffa028"
+local DEAL_RATIO = 0.7 -- prix min <= 70 % du prix min habituel (7 j) => affaire
+local MAX_RECENT = 20
 
-local house
+local house, saved
 
--- Icônes de pièces du jeu (or, argent, cuivre)
+-- ===================================================================== utilitaires
+
 local GOLD   = "|TInterface\\MoneyFrame\\UI-GoldIcon:0:0:2:0|t"
 local SILVER = "|TInterface\\MoneyFrame\\UI-SilverIcon:0:0:2:0|t"
 local COPPER = "|TInterface\\MoneyFrame\\UI-CopperIcon:0:0:2:0|t"
+local STAR_TEX = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_1"
+local STAR = "|T" .. STAR_TEX .. ":0|t"
 
 local function money(c)
   if not c then return GREY .. "—|r" end
@@ -33,6 +39,11 @@ local function ageText(ts)
   return format("%d h %02d", floor(m / 60), m % 60)
 end
 
+local function pctText(p)
+  if not p then return "" end
+  return format("%s%+.1f%%|r", p >= 0 and GREEN or RED, p)
+end
+
 local function pickHouse()
   if type(BZT_DATA) ~= "table" or type(BZT_DATA.houses) ~= "table" then return nil end
   local faction, first = UnitFactionGroup("player"), nil
@@ -43,10 +54,90 @@ local function pickHouse()
   return first
 end
 
-local function addPrices(tooltip, itemID)
-  if not itemID then return end
+local function getHouse()
   house = house or pickHouse()
-  if not house then return end
+  return house
+end
+
+local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+local QCOL = { [0] = "|cff9d9d9d", "|cffffffff", "|cff1eff00", "|cff0070dd", "|cffa335ee", "|cffff8000",
+               "|cffe6cc80", "|cff00ccff" }
+
+local function nameOf(id)
+  local n = type(BZT_DATA) == "table" and BZT_DATA.names and BZT_DATA.names[id]
+  if n then return n[1], n[2] end
+  local name, _, q = getInfo(id)
+  if not name and C_Item and C_Item.RequestLoadItemDataByID then
+    C_Item.RequestLoadItemDataByID(id) -- le jeu répondra par GET_ITEM_INFO_RECEIVED
+  end
+  return name or ("Objet #" .. id), q or 1
+end
+
+local function coloredName(id)
+  local n, q = nameOf(id)
+  return (QCOL[q] or QCOL[1]) .. n .. "|r"
+end
+
+local function itemIcon(id)
+  return (C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(id))
+      or (GetItemIcon and GetItemIcon(id)) or "Interface\\Icons\\INV_Misc_QuestionMark"
+end
+
+local function itemLink(id)
+  local _, link = getInfo(id)
+  return link
+end
+
+local function entry(id)
+  return house and house.items[id]
+end
+
+local function change24(e)
+  if e and e[1] and e[5] and e[5] > 0 and e[1] ~= e[5] then return (e[1] / e[5] - 1) * 100 end
+end
+
+-- affaire : prix min actuel <= 70 % du prix min habituel (médiane des prix min sur 7 j), objet qui se vend
+local function dealRatio(e)
+  local mn, ref, sold = e[1], e[6], e[4]
+  if mn and ref and ref > 0 and sold and sold > 0 and mn <= ref * DEAL_RATIO then return mn / ref end
+end
+
+local function parseHistory(h, id)
+  local s = h.hist and h.hist[id]
+  if not s then return nil end
+  local pts = {}
+  for age, mn, med in s:gmatch("(%w+):(%w+):?(%w*)") do
+    local m = tonumber(mn, 36)
+    pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m }
+  end
+  return pts
+end
+
+-- recherche insensible à la casse et aux accents
+local ACC = { ["à"] = "a", ["â"] = "a", ["ä"] = "a", ["é"] = "e", ["è"] = "e", ["ê"] = "e", ["ë"] = "e",
+              ["î"] = "i", ["ï"] = "i", ["ô"] = "o", ["ö"] = "o", ["ù"] = "u", ["û"] = "u", ["ü"] = "u",
+              ["ç"] = "c", ["œ"] = "oe", ["À"] = "a", ["Â"] = "a", ["É"] = "e", ["È"] = "e", ["Ê"] = "e",
+              ["Î"] = "i", ["Ô"] = "o", ["Û"] = "u", ["Ç"] = "c", ["Œ"] = "oe" }
+local function norm(s)
+  s = s:gsub("[\195\197][\128-\191]", ACC):gsub("\226\128\153", "'") -- accents, apostrophe typographique
+  return (s:gsub("[A-Z]", string.lower))                            -- minuscules (ASCII seulement : sûr)
+end
+
+local function initSaved()
+  if not saved then
+    if type(BZT_SAVED) ~= "table" then BZT_SAVED = {} end
+    saved = BZT_SAVED
+    saved.fav = saved.fav or {}
+    saved.recent = saved.recent or {}
+    saved.days = saved.days or 7
+  end
+  return saved
+end
+
+-- ===================================================================== infobulle
+
+local function addPrices(tooltip, itemID)
+  if not itemID or not getHouse() then return end
   local e = house.items[itemID]
   if not e or not e[1] then return end -- pas en vente : rien dans l'infobulle
   -- une seule ligne : fraîcheur des données + prix min actuel (détails : Alt+clic)
@@ -60,15 +151,13 @@ local function itemIDFromTooltip(tooltip, data)
   return link and tonumber(link:match("item:(%d+)"))
 end
 
--- objet affiché dans l'infobulle survolée (pour Alt+clic n'importe où, y compris dans l'HV)
-local hoverID
+local hoverID -- objet de l'infobulle survolée (pour Alt+clic n'importe où, y compris dans l'HV)
 
 local function onItemTooltip(tooltip, id)
   if tooltip == GameTooltip then hoverID = id end
   addPrices(tooltip, id)
 end
 
--- Accroche des infobulles : API moderne si disponible, sinon méthode classique
 if TooltipDataProcessor and Enum and Enum.TooltipDataType then
   TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
     if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip then return end
@@ -82,326 +171,763 @@ else
 end
 GameTooltip:HookScript("OnHide", function() hoverID = nil end)
 
--- Commandes : /bz  et  /bz affaires
-local function itemLabel(id)
-  local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
-  local _, link = getInfo(id)
-  return link or ("Objet #" .. id)
-end
-
 local function status()
-  house = house or pickHouse()
-  if not house then
+  if not getHouse() then
     print(TITLE .. " : aucune donnée. Ouvre le lanceur BZ Terminal, puis fais /reload.")
     return
   end
   local n = 0
   for _ in pairs(house.items) do n = n + 1 end
-  print(format("%s : %s, %d objets, données d'il y a %s.", TITLE, house.name or "?", n, ageText(house.ts)))
+  print(format("%s : %s, %d objets, données d'il y a %s. %s/bz|r pour chercher un objet.",
+               TITLE, house.name or "?", n, ageText(house.ts), AMBER))
   if time() - house.ts > 2 * 3600 then
     print(TITLE .. " : données de plus de 2 h. Fais /reload ; si ça persiste, ouvre le lanceur BZ Terminal.")
   end
 end
 
-local function deals()
-  house = house or pickHouse()
-  if not house then return status() end
-  local list = {}
-  for id, e in pairs(house.items) do
-    local mn, med7, sold = e[1], e[3], e[4]
-    if mn and med7 and med7 > 0 and sold and sold > 0 and mn <= med7 * DEAL_RATIO then
-      list[#list + 1] = { id = id, mn = mn, med7 = med7, r = mn / med7 }
-    end
-  end
-  table.sort(list, function(a, b) return a.r < b.r end)
-  if #list == 0 then
-    print(TITLE .. " : pas d'affaire repérée pour l'instant (il faut quelques jours d'historique).")
-    return
-  end
-  print(TITLE .. " : meilleures affaires (prix min vs médiane 7j)")
-  for i = 1, math.min(10, #list) do
-    local d = list[i]
-    print(format("  %s  %s  %s-%d%%|r", itemLabel(d.id), money(d.mn), GREEN, floor((1 - d.r) * 100 + 0.5)))
-  end
-end
+-- ===================================================================== courbe
 
--- ===== Fenêtre « courbe des prix » (Alt+clic sur un objet, ou /bz h [objet]) =====
-local HW, HH = 470, 300                      -- taille de la fenêtre
-local PL, PR, PT, PB = 78, 16, 64, 30         -- marges du graphique dans la fenêtre
-local CW, CH = HW - PL - PR, HH - PT - PB     -- taille du graphique
 local C_MIN, C_MED = { 1, 0.63, 0.16, 1 }, { 0.45, 0.65, 1, 0.9 }
-local hist
 
--- BZT_DATA.houses[k].hist[id] = "age:min:med;..." (base 36, age en heures, du plus ancien au plus récent)
-local function parseHistory(h, id)
-  local s = h.hist and h.hist[id]
-  if not s then return nil end
-  local pts = {}
-  for age, mn, med in s:gmatch("(%w+):(%w+):?(%w*)") do
-    local m = tonumber(mn, 36)
-    pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m }
-  end
-  return pts
+local function pointText(p)
+  return format("%s   %smin|r %s   |cff73a6ffméd.|r %s", date("%d/%m %Hh", p.t), AMBER, money(p.min), money(p.med))
 end
 
-local function chartLine(f, n)
-  local l = f.lines[n]
+local function chartLine(ch, n)
+  local l = ch.lines[n]
   if not l then
-    if f.chart.CreateLine then
-      l = f.chart:CreateLine(nil, "ARTWORK")
+    if ch.frame.CreateLine then
+      l = ch.frame:CreateLine(nil, "ARTWORK")
       l:SetThickness(2)
     else -- client sans lignes : on dessine des points
-      l = f.chart:CreateTexture(nil, "ARTWORK")
+      l = ch.frame:CreateTexture(nil, "ARTWORK")
       l:SetSize(3, 3)
     end
-    f.lines[n] = l
+    ch.lines[n] = l
   end
   l:Show()
   return l
 end
 
-local function drawSeries(f, pts, key, color, n)
+local function drawSeries(ch, pts, key, color, n)
   for i = 1, #pts do
-    local x, y = f.sx(pts[i].t), f.sy(pts[i][key])
-    if f.chart.CreateLine then
+    local x, y = ch.sx(pts[i].t), ch.sy(pts[i][key])
+    if ch.frame.CreateLine then
       if i > 1 then
         n = n + 1
-        local l = chartLine(f, n)
+        local l = chartLine(ch, n)
         l:SetColorTexture(unpack(color))
-        l:SetStartPoint("BOTTOMLEFT", f.chart, f.sx(pts[i - 1].t), f.sy(pts[i - 1][key]))
-        l:SetEndPoint("BOTTOMLEFT", f.chart, x, y)
+        l:SetStartPoint("BOTTOMLEFT", ch.frame, ch.sx(pts[i - 1].t), ch.sy(pts[i - 1][key]))
+        l:SetEndPoint("BOTTOMLEFT", ch.frame, x, y)
       end
     else
       n = n + 1
-      local l = chartLine(f, n)
+      local l = chartLine(ch, n)
       l:SetColorTexture(unpack(color))
       l:ClearAllPoints()
-      l:SetPoint("CENTER", f.chart, "BOTTOMLEFT", x, y)
+      l:SetPoint("CENTER", ch.frame, "BOTTOMLEFT", x, y)
     end
   end
   return n
 end
 
-local function pointText(p)
-  return format("%s   |cffffa028min|r %s   |cff73a6ffméd.|r %s", date("%d/%m %Hh", p.t), money(p.min), money(p.med))
+local function createChart(parent, w, h)
+  local ch = { w = w, h = h, lines = {}, axis = {}, ylabels = {}, xlabels = {} }
+  local c = CreateFrame("Frame", nil, parent)
+  c:SetSize(w, h)
+  ch.frame = c
+  local bg = c:CreateTexture(nil, "BACKGROUND")
+  bg:SetAllPoints()
+  bg:SetColorTexture(1, 1, 1, 0.03)
+
+  for i = 1, 4 do -- repères horizontaux + prix
+    local y = h * (i - 1) / 3
+    local g = c:CreateTexture(nil, "BORDER")
+    g:SetColorTexture(1, 1, 1, 0.08)
+    g:SetSize(w, 1)
+    g:SetPoint("BOTTOMLEFT", 0, y)
+    local label = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    label:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, y)
+    label:SetJustifyH("RIGHT")
+    ch.ylabels[i] = label
+    ch.axis[#ch.axis + 1], ch.axis[#ch.axis + 2] = g, label
+  end
+  for i = 1, 3 do -- dates
+    local label = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    label:SetPoint(i == 1 and "TOPLEFT" or i == 2 and "TOP" or "TOPRIGHT", c,
+                   i == 1 and "BOTTOMLEFT" or i == 2 and "BOTTOM" or "BOTTOMRIGHT", 0, -5)
+    ch.xlabels[i] = label
+    ch.axis[#ch.axis + 1] = label
+  end
+
+  local legend = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  legend:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 5)
+  legend:SetText(AMBER .. "—|r Prix min   |cff73a6ff—|r Médiane")
+  ch.info = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  ch.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
+  ch.empty = c:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  ch.empty:SetPoint("CENTER")
+
+  ch.cursor = c:CreateTexture(nil, "OVERLAY") -- repère vertical au survol
+  ch.cursor:SetColorTexture(1, 1, 1, 0.35)
+  ch.cursor:SetSize(1, h)
+  c:SetScript("OnUpdate", function(self)
+    local view = ch.view
+    if not view or #view < 2 or not self:GetLeft() then return end
+    if not self:IsMouseOver() then
+      if ch.cursor:IsShown() then
+        ch.cursor:Hide()
+        ch.info:SetText(pointText(view[#view]))
+      end
+      return
+    end
+    local x = GetCursorPosition() / self:GetEffectiveScale() - self:GetLeft()
+    local best, bd = view[1], math.huge
+    for _, p in ipairs(view) do
+      local d = math.abs(ch.sx(p.t) - x)
+      if d < bd then best, bd = p, d end
+    end
+    ch.cursor:ClearAllPoints()
+    ch.cursor:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", ch.sx(best.t), 0)
+    ch.cursor:Show()
+    ch.info:SetText(pointText(best))
+  end)
+  return ch
 end
 
-local function renderHistory(f, days)
-  f.days = days
-  f.b7:SetEnabled(days ~= 7)
-  f.b30:SetEnabled(days ~= 30)
-  for _, l in ipairs(f.lines) do l:Hide() end
-  f.cursor:Hide()
-
-  local shown, tmin = {}, house.ts - days * 86400
-  for _, p in ipairs(f.pts) do
-    if p.t >= tmin then shown[#shown + 1] = p end
+-- dessine les points des `days` derniers jours ; renvoie la variation du prix min sur la période
+local function renderChart(ch, pts, days)
+  for _, l in ipairs(ch.lines) do l:Hide() end
+  ch.cursor:Hide()
+  local view, tmin = {}, house.ts - days * 86400
+  for _, p in ipairs(pts or {}) do
+    if p.t >= tmin then view[#view + 1] = p end
   end
-  f.view = shown
-  local ok = #shown >= 2
-  for _, w in ipairs(f.axis) do w:SetShown(ok) end
+  ch.view = view
+  local ok = #view >= 2
+  for _, w in ipairs(ch.axis) do w:SetShown(ok) end
   if not ok then
-    f.info:SetText(GREY .. "Pas assez de points sur " .. days .. " jours.|r")
-    f.change:SetText("")
-    return
+    ch.info:SetText("")
+    ch.empty:SetText(#(pts or {}) >= 2 and ("Pas assez de points sur " .. days .. " jours.")
+                     or "Pas encore d'historique pour cet objet.")
+    ch.empty:Show()
+    return nil
   end
+  ch.empty:Hide()
 
   local lo, hi = math.huge, 0
-  for _, p in ipairs(shown) do
+  for _, p in ipairs(view) do
     lo, hi = math.min(lo, p.min, p.med), math.max(hi, p.min, p.med)
   end
   local pad = (hi - lo) * 0.08
   if pad == 0 then pad = math.max(1, hi * 0.1) end
   lo, hi = math.max(0, lo - pad), hi + pad
-  local t0, t1 = shown[1].t, shown[#shown].t
-  f.sx = function(t) return (t - t0) / (t1 - t0) * CW end
-  f.sy = function(v) return (v - lo) / (hi - lo) * CH end
+  local t0, t1 = view[1].t, view[#view].t
+  ch.sx = function(t) return (t - t0) / (t1 - t0) * ch.w end
+  ch.sy = function(v) return (v - lo) / (hi - lo) * ch.h end
 
-  for i, label in ipairs(f.ylabels) do -- 4 graduations de prix
+  for i, label in ipairs(ch.ylabels) do
     label:SetText(money(floor(lo + (hi - lo) * (i - 1) / 3 + 0.5)))
   end
-  for i, label in ipairs(f.xlabels) do -- 3 dates
+  for i, label in ipairs(ch.xlabels) do
     label:SetText(date(days <= 7 and "%d/%m %Hh" or "%d/%m", t0 + (t1 - t0) * (i - 1) / 2))
   end
-
-  local n = drawSeries(f, shown, "med", C_MED, 0)
-  drawSeries(f, shown, "min", C_MIN, n)
-
-  local first, last = shown[1].min, shown[#shown].min
-  local p = (last / first - 1) * 100
-  f.change:SetText(format("Prix min sur %d j : %s%+.1f%%|r", days, p >= 0 and GREEN or RED, p))
-  f.info:SetText(pointText(shown[#shown]))
+  local n = drawSeries(ch, view, "med", C_MED, 0)
+  drawSeries(ch, view, "min", C_MIN, n)
+  ch.info:SetText(pointText(view[#view]))
+  return (view[#view].min / view[1].min - 1) * 100
 end
 
-local function createHistory()
-  local f = CreateFrame("Frame", "BZTerminalHistory", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-  f:SetSize(HW, HH)
-  f:SetPoint("CENTER")
-  f:SetFrameStrata("DIALOG")
+-- ===================================================================== fenêtre principale
+
+local W, H = 800, 470
+local LW = 300               -- largeur de la colonne de gauche (recherche)
+local ROWS, ROW_H = 13, 24
+local main                   -- la fenêtre (créée à la première ouverture)
+local index                  -- tous les objets connus : { id, key (nom normalisé) }
+
+local function buildIndex()
+  index = {}
+  local seen = {}
+  local function add(id)
+    if not seen[id] then
+      seen[id] = true
+      index[#index + 1] = { id = id, key = norm((nameOf(id))) }
+    end
+  end
+  if BZT_DATA.names then for id in pairs(BZT_DATA.names) do add(id) end end
+  for id in pairs(house.items) do add(id) end
+  if house.hist then for id in pairs(house.hist) do add(id) end end
+end
+
+local function search(text)
+  local q = norm(text)
+  local words = {}
+  for w in q:gmatch("%S+") do words[#words + 1] = w end
+  q = table.concat(words, " ")
+  local num, res = tonumber(q), {}
+  if #words == 0 then return res end
+  for _, it in ipairs(index) do
+    local ok = true
+    for _, w in ipairs(words) do
+      if not it.key:find(w, 1, true) then ok = false break end
+    end
+    if ok or it.id == num then
+      local s = it.key:find(q, 1, true)
+      local score = it.id == num and 0 or s == 1 and 1 or (s and it.key:sub(s - 1, s - 1) == " ") and 2 or 3
+      local e = house.items[it.id]
+      res[#res + 1] = { id = it.id, score = score, listed = e and e[1] and 0 or 1, vol = e and e[4] or 0, key = it.key }
+    end
+  end
+  table.sort(res, function(a, b)
+    if a.score ~= b.score then return a.score < b.score end
+    if a.listed ~= b.listed then return a.listed < b.listed end
+    if a.vol ~= b.vol then return a.vol > b.vol end
+    return a.key < b.key
+  end)
+  return res
+end
+
+local refreshList, selectItem -- déclarées plus bas
+
+local function addRecent(id)
+  local r = initSaved().recent
+  for i = #r, 1, -1 do
+    if r[i] == id then table.remove(r, i) end
+  end
+  table.insert(r, 1, id)
+  while #r > MAX_RECENT do table.remove(r) end
+end
+
+local function toggleFav(id)
+  local fav = initSaved().fav
+  fav[id] = not fav[id] or nil
+  refreshList(true)
+  if main.current == id then selectItem(id, true) end
+end
+
+-- contenu de la liste selon l'onglet : { {id=, right=texte de droite}, ... }
+local function listItems()
+  local tab, out = main.tab, {}
+  local function priceOf(id)
+    local e = entry(id)
+    return e and e[1] and money(e[1]) or GREY .. "pas en vente|r"
+  end
+  if tab == "fav" then
+    local ids = {}
+    for id in pairs(initSaved().fav) do ids[#ids + 1] = id end
+    table.sort(ids, function(a, b) return norm((nameOf(a))) < norm((nameOf(b))) end)
+    for _, id in ipairs(ids) do out[#out + 1] = { id = id, right = priceOf(id) } end
+    main.count:SetText(#out == 0 and GREY .. "Aucun favori : clic droit sur un objet pour l'ajouter.|r"
+                       or #out .. " favori" .. (#out > 1 and "s" or ""))
+  elseif tab == "deals" then
+    local list = {}
+    for id, e in pairs(house.items) do
+      local r = dealRatio(e)
+      if r then list[#list + 1] = { id = id, r = r, gain = e[6] - e[1] } end
+    end
+    -- les plus gros gains par unité d'abord (sinon les objets à 1 pc à -99 % noient tout)
+    table.sort(list, function(a, b) return a.gain > b.gain end)
+    for _, d in ipairs(list) do
+      out[#out + 1] = { id = d.id, right = format("%s %s-%d%%|r", priceOf(d.id), GREEN, floor((1 - d.r) * 100 + 0.5)) }
+    end
+    main.count:SetText(#out == 0 and GREY .. "Pas d'affaire repérée pour l'instant.|r"
+                       or #out .. " affaire" .. (#out > 1 and "s" or "") .. " (prix min < 70 % du prix habituel)")
+  else
+    local text = main.search:GetText() or ""
+    if text:find("%S") then
+      for _, r in ipairs(search(text)) do out[#out + 1] = { id = r.id, right = priceOf(r.id) } end
+      main.count:SetText(#out == 0 and GREY .. "Aucun objet trouvé.|r"
+                         or #out .. " résultat" .. (#out > 1 and "s" or ""))
+    else
+      for _, id in ipairs(initSaved().recent) do out[#out + 1] = { id = id, right = priceOf(id) } end
+      main.count:SetText(#out == 0 and GREY .. "Tape le nom d'un objet (même partiel, sans accents).|r"
+                         or "Consultés récemment")
+    end
+  end
+  return out
+end
+
+local function updateRows()
+  local list, fav = main.list, initSaved().fav
+  for i, row in ipairs(main.rows) do
+    local it = list[main.offset + i]
+    if it then
+      row.id = it.id
+      row.icon:SetTexture(itemIcon(it.id))
+      row.name:SetText((fav[it.id] and STAR .. " " or "") .. coloredName(it.id))
+      row.right:SetText(it.right)
+      row.sel:SetShown(it.id == main.current)
+      row.cur:SetShown(main.offset + i == main.cursor)
+      row:Show()
+    else
+      row.id = nil
+      row:Hide()
+    end
+  end
+  local maxOff = math.max(0, #list - ROWS)
+  main.scroll:SetShown(maxOff > 0)
+  main.scroll.guard = true
+  main.scroll:SetMinMaxValues(0, maxOff)
+  main.scroll:SetValue(main.offset)
+  main.scroll.guard = false
+end
+
+function refreshList(keepOffset)
+  main.list = listItems()
+  if not keepOffset then main.offset, main.cursor = 0, 1 end
+  main.offset = math.max(0, math.min(main.offset, #main.list - ROWS))
+  main.cursor = math.max(1, math.min(main.cursor, #main.list))
+  updateRows()
+end
+
+local function setTab(tab)
+  main.tab = tab
+  for k, b in pairs(main.tabs) do b:SetEnabled(k ~= tab) end
+  refreshList()
+end
+
+local function moveCursor(delta)
+  local n = #main.list
+  if n == 0 then return end
+  main.cursor = math.max(1, math.min(n, main.cursor + delta))
+  if main.cursor <= main.offset then main.offset = main.cursor - 1 end
+  if main.cursor > main.offset + ROWS then main.offset = main.cursor - ROWS end
+  updateRows()
+end
+
+function selectItem(id, keepRecent)
+  local d = main.detail
+  main.current = id
+  if not keepRecent then addRecent(id) end
+  d.none:Hide()
+  d.box:Show()
+  d.icon:SetTexture(itemIcon(id))
+  d.name:SetText(coloredName(id))
+  d.star:GetNormalTexture():SetDesaturated(not saved.fav[id])
+  d.star:SetAlpha(saved.fav[id] and 1 or 0.35)
+
+  local e = entry(id)
+  d.v[1]:SetText(e and e[1] and money(e[1]) or GREY .. "pas en vente|r")
+  d.v[2]:SetText(money(e and e[6]))
+  d.v[3]:SetText(money(e and e[3]))
+  d.v[4]:SetText(e and e[4] and e[4] > 0 and tostring(e[4]) or GREY .. "—|r")
+  local sub = {}
+  local c24 = change24(e)
+  if c24 then sub[#sub + 1] = "Prix min sur 24 h : " .. pctText(c24) end
+  local r = e and dealRatio(e)
+  if r then sub[#sub + 1] = format("%sAffaire : %d %% sous le prix habituel|r", GREEN, floor((1 - r) * 100 + 0.5)) end
+  if not (e and e[1]) then sub[#sub + 1] = GREY .. "Aucune enchère en ce moment.|r" end
+  d.sub:SetText(table.concat(sub, "   ·   "))
+
+  -- période : celle choisie, sauf si elle n'a pas assez de points
+  local pts = parseHistory(house, id)
+  local days = saved.days
+  if days == 7 and pts then
+    local n = 0
+    for _, p in ipairs(pts) do
+      if p.t >= house.ts - 7 * 86400 then n = n + 1 end
+    end
+    if n < 2 then days = 30 end
+  end
+  d.b7:SetEnabled(days ~= 7)
+  d.b30:SetEnabled(days ~= 30)
+  local p = renderChart(d.chart, pts, days)
+  d.period:SetText(p and ("Prix min sur " .. days .. " j : " .. pctText(p)) or "")
+  updateRows()
+end
+
+local function setDays(days)
+  initSaved().days = days
+  if main.current then selectItem(main.current, true) end
+end
+
+local function rowClick(row, button)
+  local id = row.id
+  if not id then return end
+  if button == "RightButton" then return toggleFav(id) end
+  if IsShiftKeyDown() then
+    local link = itemLink(id)
+    if link and ChatEdit_InsertLink then
+      main.inserting = true -- notre propre lien : ne pas relancer de recherche
+      ChatEdit_InsertLink(link)
+      main.inserting = false
+    end
+    return
+  end
+  if IsControlKeyDown() then
+    local link = itemLink(id)
+    if link and DressUpItemLink then DressUpItemLink(link) end
+    return
+  end
+  for i, r in ipairs(main.rows) do
+    if r == row then main.cursor = main.offset + i end
+  end
+  selectItem(id)
+end
+
+local function showItemTooltip(owner, id)
+  GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+  if GameTooltip.SetItemByID then GameTooltip:SetItemByID(id) else GameTooltip:SetHyperlink("item:" .. id) end
+  GameTooltip:Show()
+end
+
+local function button(parent, text, w, h, onClick)
+  local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+  b:SetSize(w, h)
+  b:SetText(text)
+  b:SetScript("OnClick", onClick)
+  return b
+end
+
+local function createMain()
+  initSaved()
+  local f = CreateFrame("Frame", "BZTerminalMain", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+  main = f
+  f:SetSize(W, H)
+  local pos = saved.pos
+  if pos then f:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4]) else f:SetPoint("CENTER") end
+  f:SetFrameStrata("HIGH")
+  f:SetToplevel(true)
   f:SetClampedToScreen(true)
   f:SetMovable(true)
   f:EnableMouse(true)
   f:RegisterForDrag("LeftButton")
   f:SetScript("OnDragStart", f.StartMoving)
-  f:SetScript("OnDragStop", f.StopMovingOrSizing)
+  f:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    local p, _, rp, x, y = self:GetPoint()
+    saved.pos = { p, rp, x, y }
+  end)
   if f.SetBackdrop then
     f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
                     edgeSize = 14, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
-    f:SetBackdropColor(0.03, 0.03, 0.03, 0.95)
+    f:SetBackdropColor(0.03, 0.03, 0.03, 0.96)
     f:SetBackdropBorderColor(1, 0.63, 0.16, 0.9)
   end
-  tinsert(UISpecialFrames, "BZTerminalHistory") -- Échap ferme la fenêtre
-
+  tinsert(UISpecialFrames, "BZTerminalMain") -- Échap ferme la fenêtre
   CreateFrame("Button", nil, f, "UIPanelCloseButton"):SetPoint("TOPRIGHT", 2, 2)
 
-  f.icon = f:CreateTexture(nil, "ARTWORK")
-  f.icon:SetSize(30, 30)
-  f.icon:SetPoint("TOPLEFT", 12, -12)
-  f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-  f.title:SetPoint("TOPLEFT", f.icon, "TOPRIGHT", 8, 0)
-  f.title:SetPoint("RIGHT", f, "RIGHT", -130, 0)
-  f.title:SetJustifyH("LEFT")
-  f.change = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  f.change:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -3)
+  local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  title:SetPoint("TOPLEFT", 14, -12)
+  title:SetText(AMBER .. "BZ TERMINAL|r")
+  f.fresh = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  f.fresh:SetPoint("LEFT", title, "RIGHT", 12, -1)
 
-  f.b30 = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  f.b30:SetSize(46, 20)
-  f.b30:SetPoint("TOPRIGHT", -32, -12)
-  f.b30:SetText("30 j")
-  f.b30:SetScript("OnClick", function() renderHistory(f, 30) end)
-  f.b7 = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-  f.b7:SetSize(46, 20)
-  f.b7:SetPoint("RIGHT", f.b30, "LEFT", -4, 0)
-  f.b7:SetText("7 j")
-  f.b7:SetScript("OnClick", function() renderHistory(f, 7) end)
-
-  local c = CreateFrame("Frame", nil, f)
-  c:SetPoint("TOPLEFT", PL, -PT)
-  c:SetSize(CW, CH)
-  local bg = c:CreateTexture(nil, "BACKGROUND")
-  bg:SetAllPoints()
-  bg:SetColorTexture(1, 1, 1, 0.03)
-  f.chart, f.lines, f.axis, f.ylabels, f.xlabels = c, {}, {}, {}, {}
-
-  for i = 1, 4 do -- lignes de repère horizontales + prix
-    local y = CH * (i - 1) / 3
-    local g = c:CreateTexture(nil, "BORDER")
-    g:SetColorTexture(1, 1, 1, 0.08)
-    g:SetSize(CW, 1)
-    g:SetPoint("BOTTOMLEFT", 0, y)
-    local label = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    label:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, y)
-    label:SetJustifyH("RIGHT")
-    f.ylabels[i] = label
-    f.axis[#f.axis + 1], f.axis[#f.axis + 2] = g, label
-  end
-  for i = 1, 3 do -- dates
-    local label = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    label:SetPoint(i == 1 and "TOPLEFT" or i == 2 and "TOP" or "TOPRIGHT", c,
-                   i == 1 and "BOTTOMLEFT" or i == 2 and "BOTTOM" or "BOTTOMRIGHT", 0, -5)
-    f.xlabels[i] = label
-    f.axis[#f.axis + 1] = label
-  end
-
-  f.legend = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  f.legend:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 5)
-  f.legend:SetText("|cffffa028—|r Prix min   |cff73a6ff—|r Médiane")
-  f.info = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  f.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
-
-  f.cursor = c:CreateTexture(nil, "OVERLAY") -- repère vertical au survol
-  f.cursor:SetColorTexture(1, 1, 1, 0.35)
-  f.cursor:SetSize(1, CH)
-  c:SetScript("OnUpdate", function(self)
-    local shown = f.view
-    if not shown or #shown < 2 or not self:GetLeft() then return end
-    if not self:IsMouseOver() then
-      if f.cursor:IsShown() then
-        f.cursor:Hide()
-        f.info:SetText(pointText(shown[#shown]))
-      end
-      return
+  -- ---------- colonne de gauche : recherche + liste
+  local sb = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+  f.search = sb
+  sb:SetSize(LW - 8, 22)
+  sb:SetPoint("TOPLEFT", 20, -42)
+  sb:SetAutoFocus(false)
+  sb:SetMaxLetters(60)
+  local ph = sb:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  ph:SetPoint("LEFT", 2, 0)
+  ph:SetText("Rechercher un objet...")
+  sb:SetScript("OnTextChanged", function(self)
+    ph:SetShown(self:GetText() == "")
+    if f.tab ~= "search" then
+      f.tab = "search"
+      for k, b in pairs(f.tabs) do b:SetEnabled(k ~= "search") end
     end
-    local x = GetCursorPosition() / self:GetEffectiveScale() - self:GetLeft()
-    local best, bd = shown[1], math.huge
-    for _, p in ipairs(shown) do
-      local d = math.abs(f.sx(p.t) - x)
-      if d < bd then best, bd = p, d end
-    end
-    f.cursor:ClearAllPoints()
-    f.cursor:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", f.sx(best.t), 0)
-    f.cursor:Show()
-    f.info:SetText(pointText(best))
+    refreshList()
+  end)
+  sb:SetScript("OnEnterPressed", function()
+    local it = f.list[f.cursor]
+    if it then selectItem(it.id) end
+  end)
+  sb:SetScript("OnEscapePressed", function(self)
+    if self:GetText() ~= "" then self:SetText("") else self:ClearFocus(); f:Hide() end
+  end)
+  sb:SetScript("OnArrowPressed", function(_, key)
+    if key == "UP" then moveCursor(-1) elseif key == "DOWN" then moveCursor(1) end
+  end)
+  sb:SetScript("OnTabPressed", function()
+    local order = { search = "fav", fav = "deals", deals = "search" }
+    setTab(order[f.tab] or "search")
+  end)
+
+  f.tabs = {
+    search = button(f, "Recherche", 96, 20, function() setTab("search"); sb:SetFocus() end),
+    fav = button(f, STAR .. " Favoris", 96, 20, function() setTab("fav") end),
+    deals = button(f, "Affaires", 96, 20, function() setTab("deals") end),
+  }
+  f.tabs.search:SetPoint("TOPLEFT", 14, -70)
+  f.tabs.fav:SetPoint("LEFT", f.tabs.search, "RIGHT", 6, 0)
+  f.tabs.deals:SetPoint("LEFT", f.tabs.fav, "RIGHT", 6, 0)
+
+  f.count = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  f.count:SetPoint("TOPLEFT", 16, -98)
+  f.count:SetWidth(LW)
+  f.count:SetJustifyH("LEFT")
+
+  local list = CreateFrame("Frame", nil, f)
+  list:SetPoint("TOPLEFT", 12, -114)
+  list:SetSize(LW, ROWS * ROW_H)
+  list:EnableMouseWheel(true)
+  list:SetScript("OnMouseWheel", function(_, delta)
+    f.offset = math.max(0, math.min(#f.list - ROWS, f.offset - delta * 3))
+    updateRows()
+  end)
+  f.rows = {}
+  for i = 1, ROWS do
+    local row = CreateFrame("Button", nil, list)
+    row:SetSize(LW - 14, ROW_H)
+    row:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    row.sel = row:CreateTexture(nil, "BACKGROUND")
+    row.sel:SetAllPoints()
+    row.sel:SetColorTexture(1, 0.63, 0.16, 0.22)
+    row.cur = row:CreateTexture(nil, "BORDER")
+    row.cur:SetAllPoints()
+    row.cur:SetColorTexture(1, 1, 1, 0.07)
+    row.hl = row:CreateTexture(nil, "HIGHLIGHT")
+    row.hl:SetAllPoints()
+    row.hl:SetColorTexture(1, 1, 1, 0.1)
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(ROW_H - 4, ROW_H - 4)
+    row.icon:SetPoint("LEFT", 2, 0)
+    row.right = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.right:SetPoint("RIGHT", -4, 0)
+    row.right:SetJustifyH("RIGHT")
+    row.name = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.name:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
+    row.name:SetPoint("RIGHT", row.right, "LEFT", -6, 0)
+    row.name:SetJustifyH("LEFT")
+    row.name:SetWordWrap(false)
+    row:SetScript("OnClick", rowClick)
+    row:SetScript("OnEnter", function(self) if self.id then showItemTooltip(self, self.id) end end)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    f.rows[i] = row
+  end
+
+  local sc = CreateFrame("Slider", nil, f)
+  f.scroll = sc
+  sc:SetOrientation("VERTICAL")
+  sc:SetPoint("TOPRIGHT", list, "TOPRIGHT", 0, 0)
+  sc:SetSize(8, ROWS * ROW_H)
+  sc:SetValueStep(1)
+  local track = sc:CreateTexture(nil, "BACKGROUND")
+  track:SetAllPoints()
+  track:SetColorTexture(1, 1, 1, 0.05)
+  local thumb = sc:CreateTexture(nil, "OVERLAY")
+  thumb:SetColorTexture(1, 0.63, 0.16, 0.7)
+  thumb:SetSize(8, 30)
+  sc:SetThumbTexture(thumb)
+  sc:SetScript("OnValueChanged", function(self, v)
+    if self.guard then return end
+    f.offset = floor(v + 0.5)
+    updateRows()
+  end)
+
+  local hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  hint:SetPoint("BOTTOMLEFT", 16, 12)
+  hint:SetWidth(LW)
+  hint:SetJustifyH("LEFT")
+  hint:SetText("Haut/Bas + Entrée : ouvrir · Tab : onglet · Clic droit : favori\nMaj+clic : lien dans le chat · Ctrl+clic : essayer")
+
+  local sep = f:CreateTexture(nil, "BORDER")
+  sep:SetColorTexture(1, 0.63, 0.16, 0.25)
+  sep:SetSize(1, H - 50)
+  sep:SetPoint("TOPLEFT", LW + 20, -40)
+
+  -- ---------- colonne de droite : fiche de l'objet
+  local d = {}
+  f.detail = d
+  local X = LW + 34                      -- début de la colonne de droite
+  local RW = W - X - 16                  -- sa largeur
+  d.none = f:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  d.none:SetPoint("CENTER", f, "TOPLEFT", X + RW / 2, -H / 2)
+  d.none:SetText("Cherche un objet à gauche,\nou fais Alt+clic sur un objet en jeu.")
+  d.box = CreateFrame("Frame", nil, f)
+  d.box:SetPoint("TOPLEFT", X, -40)
+  d.box:SetSize(RW, H - 50)
+  d.box:Hide()
+  local B = d.box
+
+  local iconBtn = CreateFrame("Button", nil, B)
+  iconBtn:SetSize(38, 38)
+  iconBtn:SetPoint("TOPLEFT", 0, 0)
+  d.icon = iconBtn:CreateTexture(nil, "ARTWORK")
+  d.icon:SetAllPoints()
+  iconBtn:SetScript("OnEnter", function(self) if f.current then showItemTooltip(self, f.current) end end)
+  iconBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  d.star = CreateFrame("Button", nil, B)
+  d.star:SetSize(22, 22)
+  d.star:SetPoint("TOPRIGHT", -24, -2)
+  d.star:SetNormalTexture(STAR_TEX)
+  d.star:SetScript("OnClick", function() if f.current then toggleFav(f.current) end end)
+  d.star:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:SetText(saved.fav[f.current] and "Retirer des favoris" or "Ajouter aux favoris")
+    GameTooltip:Show()
+  end)
+  d.star:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  d.name = B:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  d.name:SetPoint("TOPLEFT", iconBtn, "TOPRIGHT", 10, -2)
+  d.name:SetPoint("RIGHT", d.star, "LEFT", -8, 0)
+  d.name:SetJustifyH("LEFT")
+  d.name:SetWordWrap(false)
+  d.sub = B:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  d.sub:SetPoint("TOPLEFT", d.name, "BOTTOMLEFT", 0, -5)
+  d.sub:SetPoint("RIGHT", B, "RIGHT", 0, 0)
+  d.sub:SetJustifyH("LEFT")
+
+  d.v = {}
+  local labels = { "Prix min", "Prix min habituel", "Médiane annonces", "Ventes 24 h (est.)" }
+  local colW = RW / 4
+  for i, txt in ipairs(labels) do
+    local l = B:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    l:SetPoint("TOPLEFT", (i - 1) * colW, -54)
+    l:SetText(txt)
+    local v = B:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    v:SetPoint("TOPLEFT", l, "BOTTOMLEFT", 0, -3)
+    d.v[i] = v
+  end
+
+  d.b30 = button(B, "30 j", 46, 20, function() setDays(30) end)
+  d.b30:SetPoint("TOPRIGHT", 0, -96)
+  d.b7 = button(B, "7 j", 46, 20, function() setDays(7) end)
+  d.b7:SetPoint("RIGHT", d.b30, "LEFT", -4, 0)
+  d.period = B:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  d.period:SetPoint("TOPLEFT", 0, -100)
+
+  local CL = 74                          -- marge gauche pour les prix de l'axe
+  d.chart = createChart(B, RW - CL, H - 50 - 150 - 22)
+  d.chart.frame:SetPoint("TOPLEFT", CL, -150)
+
+  f.tab, f.offset, f.cursor, f.list = "search", 0, 1, {}
+  for k, b in pairs(f.tabs) do b:SetEnabled(k ~= "search") end
+  f:SetScript("OnShow", function()
+    f.fresh:SetText(GREY .. (house.name or "") .. " · données d'il y a " .. ageText(house.ts) .. "|r")
   end)
   f:Hide()
   return f
 end
 
-local function showHistory(id, link)
-  house = house or pickHouse()
-  if not house then return status() end
-  local pts = parseHistory(house, id)
-  if not pts or #pts < 2 then
-    print(TITLE .. " : pas encore d'historique pour " .. (link or itemLabel(id)) .. ".")
-    return
+local function openMain(opts)
+  if not getHouse() then return status() end
+  if not main then
+    createMain()
+    buildIndex()
   end
-  hist = hist or createHistory()
-  hist.pts = pts
-  local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
-  local _, ilink, _, _, _, _, _, _, _, tex = getInfo(id)
-  hist.title:SetText(ilink or link or ("Objet #" .. id))
-  hist.icon:SetTexture(tex or (GetItemIcon and GetItemIcon(id)) or "Interface\\Icons\\INV_Misc_QuestionMark")
-  local recent = 0
-  for _, p in ipairs(pts) do
-    if p.t >= house.ts - 7 * 86400 then recent = recent + 1 end
+  opts = opts or {}
+  main:Show()
+  main:Raise()
+  if opts.tab then
+    setTab(opts.tab)
+  elseif opts.text then
+    main.search:SetText(opts.text)
+    main.tab = "search"
+    for k, b in pairs(main.tabs) do b:SetEnabled(k ~= "search") end
+    refreshList()
+  else
+    refreshList(true)
   end
-  renderHistory(hist, recent >= 2 and 7 or 30)
-  hist:Show()
+  if opts.id then selectItem(opts.id) end
+  if opts.focus then main.search:SetFocus() end
 end
+
+local function openItem(id)
+  openMain({ text = (nameOf(id)), id = id })
+end
+
+function BZT_Toggle()
+  if main and main:IsShown() then main:Hide() else openMain({ focus = true }) end
+end
+BINDING_HEADER_BZTERMINAL = "BZ Terminal"
+BINDING_NAME_BZTERMINAL_TOGGLE = "Ouvrir / fermer la recherche"
+
+-- ===================================================================== déclencheurs
 
 -- Alt+clic sur un objet. Deux déclencheurs (le premier arrivé gagne, l'autre est ignoré) :
 --  1. clic Alt n'importe où pendant qu'une infobulle d'objet est affichée (sacs, HV, métiers…)
 --  2. clic Alt « classique » du jeu (liens dans le chat, etc.)
 local lastID, lastAt = nil, 0
 
-local function altOpen(id, link)
+local function altOpen(id)
   if not id or not IsAltKeyDown() or IsShiftKeyDown() or IsControlKeyDown() then return end
   local now = GetTime()
   if id == lastID and now - lastAt < 0.5 then return end
   lastID, lastAt = id, now
-  showHistory(id, link)
+  openItem(id)
 end
 
 local mouse = CreateFrame("Frame")
 if pcall(mouse.RegisterEvent, mouse, "GLOBAL_MOUSE_DOWN") then
-  mouse:SetScript("OnEvent", function(_, _, button)
-    if button == "LeftButton" and hoverID and GameTooltip:IsShown() then altOpen(hoverID) end
+  mouse:SetScript("OnEvent", function(_, _, btn)
+    if btn == "LeftButton" and hoverID and GameTooltip:IsShown() then altOpen(hoverID) end
   end)
 end
 
 if HandleModifiedItemClick then
   hooksecurefunc("HandleModifiedItemClick", function(link)
-    if type(link) == "string" then altOpen(tonumber(link:match("item:(%d+)")), link) end
+    if type(link) == "string" then altOpen(tonumber(link:match("item:(%d+)"))) end
   end)
 end
 
+-- Maj+clic sur un objet (sacs, chat…) pendant que la recherche est active : ouvre sa fiche
+if ChatEdit_InsertLink then
+  hooksecurefunc("ChatEdit_InsertLink", function(link)
+    if main and main:IsShown() and not main.inserting and main.search:HasFocus() and type(link) == "string" then
+      local id = tonumber(link:match("item:(%d+)"))
+      if id then
+        main.search:SetText((nameOf(id)))
+        selectItem(id)
+      end
+    end
+  end)
+end
+
+-- /bz                 ouvre / ferme la fenêtre
+-- /bz <texte>         recherche
+-- /bz <lien d'objet>  fiche de l'objet
+-- /bz affaires | favoris | statut
 SLASH_BZTERMINAL1 = "/bz"
 SlashCmdList.BZTERMINAL = function(msg)
-  msg = msg or ""
+  msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
   local cmd = msg:lower()
-  if cmd:find("^aff") or cmd == "deals" then
-    deals()
-  elseif cmd:find("^h") then -- /bz h [lien d'objet ou numéro]
-    local id = tonumber(msg:match("item:(%d+)") or msg:match("(%d+)"))
-    if id then showHistory(id) else print(TITLE .. " : /bz h suivi d'un objet (Maj+clic pour insérer le lien).") end
-  else
+  local id = tonumber(msg:match("item:(%d+)"))
+  if cmd:find("^h ") or cmd == "h" then -- ancienne commande /bz h
+    msg = msg:sub(3)
+    id = id or tonumber(msg)
+  end
+  if id then
+    if getHouse() then openItem(id) else status() end
+  elseif msg == "" then
+    BZT_Toggle()
+  elseif cmd:find("^aff") or cmd == "deals" then
+    openMain({ tab = "deals" })
+  elseif cmd:find("^fav") then
+    openMain({ tab = "fav" })
+  elseif cmd == "statut" or cmd == "status" then
     status()
+  else
+    openMain({ text = msg, focus = true })
   end
 end
 
-local f = CreateFrame("Frame")
-f:RegisterEvent("PLAYER_LOGIN")
-f:SetScript("OnEvent", function()
-  house = pickHouse()
-  status()
+local ev = CreateFrame("Frame")
+ev:RegisterEvent("PLAYER_LOGIN")
+ev:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+local pendingNames = false
+ev:SetScript("OnEvent", function(_, event)
+  if event == "PLAYER_LOGIN" then
+    initSaved()
+    house = pickHouse()
+    status()
+  elseif main and main:IsShown() and not pendingNames then
+    -- un nom d'objet vient d'arriver du serveur : on rafraîchit la liste (au plus 2 fois par seconde)
+    pendingNames = true
+    local after = C_Timer and C_Timer.After or function(_, fn) fn() end
+    after(0.5, function()
+      pendingNames = false
+      if main:IsShown() then
+        updateRows()
+        if main.current then main.detail.name:SetText(coloredName(main.current)) end
+      end
+    end)
+  end
 end)

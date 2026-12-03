@@ -84,6 +84,7 @@ jobs:
           ls -lh "$out"
           size=$(stat -c %s "$out/auctions.db.gz")
           if [ "$size" -gt 95000000 ]; then echo "::error::Base trop grosse pour GitHub ($size octets)"; exit 1; fi
+          if [ "$size" -gt 75000000 ]; then echo "::warning::Base compressée à $((size / 1000000)) Mo sur 95 : prévoir l'archivage"; fi
           cd "$out"
           git init -q -b data
           git config user.name "bz-terminal-bot"
