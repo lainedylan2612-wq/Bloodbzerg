@@ -49,8 +49,8 @@ local function addPrices(tooltip, itemID)
   if not house then return end
   local e = house.items[itemID]
   if not e or not e[1] then return end -- pas en vente : rien dans l'infobulle
-  -- une seule ligne : le prix min actuel (détails : Alt+clic)
-  tooltip:AddDoubleLine(TITLE, money(e[1]), 1, 1, 1, 1, 1, 1)
+  -- une seule ligne : fraîcheur des données + prix min actuel (détails : Alt+clic)
+  tooltip:AddDoubleLine(TITLE .. GREY .. " · il y a " .. ageText(house.ts) .. "|r", money(e[1]), 1, 1, 1, 1, 1, 1)
   tooltip:Show()
 end
 
