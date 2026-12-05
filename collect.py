@@ -36,8 +36,57 @@ class Source:
         return f"r{self.ruleset}-{ah}"
 
 
+def relocalize_items(api, con, ns, budget_s=900):
+    """Si la langue a changé (ex. fr_FR -> en_GB), retraduit les noms des objets déjà connus.
+    Reprend où il s'était arrêté si le passage est interrompu ; s'arrête après `budget_s` secondes."""
+    con.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+    get = lambda k: (con.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone() or [None])[0]
+    current = get("items_locale")
+    if current is None and not con.execute("SELECT 1 FROM items LIMIT 1").fetchone():
+        current = api.locale  # base neuve : rien à retraduire
+    if current == api.locale:
+        if get("items_locale") is None:
+            with con:
+                con.execute("INSERT OR REPLACE INTO settings VALUES ('items_locale', ?)", (api.locale,))
+        return
+    start = int(get("relocale_from") or 0)
+    todo = [r[0] for r in con.execute("SELECT id FROM items WHERE id>? ORDER BY id", (start,))]
+    log(f"Traduction des noms d'objets en {api.locale} : {len(todo)} restants…")
+    namespaces = [static_namespace(ns), retail_static_namespace(ns)]
+
+    def one(item_id):
+        for sns in namespaces:
+            try:
+                j, _ = api.get(f"/data/wow/item/{item_id}", sns)
+                return item_id, j.get("name")
+            except urllib.error.HTTPError:
+                continue
+            except Exception:
+                return item_id, None  # erreur réseau : on garde l'ancien nom
+        return item_id, None
+
+    t0, done = time.time(), 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i in range(0, len(todo), 250):
+            chunk = todo[i:i + 250]
+            rows = [(name, iid) for iid, name in pool.map(one, chunk) if name]
+            with con:
+                con.executemany("UPDATE items SET name=? WHERE id=?", rows)
+                con.execute("INSERT OR REPLACE INTO settings VALUES ('relocale_from', ?)", (str(chunk[-1]),))
+            done += len(chunk)
+            log(f"  {done}/{len(todo)} noms traduits")
+            if time.time() - t0 > budget_s:
+                log("  pause : la suite au prochain passage")
+                return
+    with con:
+        con.execute("INSERT OR REPLACE INTO settings VALUES ('items_locale', ?)", (api.locale,))
+        con.execute("DELETE FROM settings WHERE key='relocale_from'")
+    log("Noms d'objets traduits.")
+
+
 def fetch_items(api, con, ns):
     """Récupère nom / qualité / icône des objets encore inconnus (repli sur le catalogue retail)."""
+    relocalize_items(api, con, ns)
     missing = [r[0] for r in con.execute(
         "SELECT DISTINCT item_id FROM live_auctions WHERE item_id NOT IN (SELECT id FROM items)")]
     if not missing:

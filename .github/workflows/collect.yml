@@ -23,7 +23,7 @@ concurrency:
 
 env:
   BZ_REGION: eu
-  BZ_LOCALE: fr_FR
+  BZ_LOCALE: en_GB            # langue des noms d'objets (celle du jeu)
   BZ_NAMESPACE: dynamic-forever-eu
   BZ_RULESET: "1"
   BZ_AUCTION_HOUSES: "113"        # 110 = Alliance, 113 = Horde, 116 = Flots noirs (ex : "110,113,116")
