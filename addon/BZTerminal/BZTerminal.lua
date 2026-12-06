@@ -138,14 +138,37 @@ end
 
 local done = setmetatable({}, { __mode = "k" }) -- infobulles déjà traitées (remis à zéro quand elles se vident)
 
+local diag, diagSource = false, nil -- /bz diag : explique dans le chat ce qui se passe à chaque infobulle
+
+local function hasOurLine(tooltip)
+  local name = tooltip:GetName()
+  for i = 1, tooltip:NumLines() do
+    local fs = name and _G[name .. "TextLeft" .. i]
+    local t = fs and fs:GetText()
+    if t and t:find("BZ Terminal", 1, true) then return true end
+  end
+  return false
+end
+
 local function addPrices(tooltip, itemID)
   done[tooltip] = true
-  if not itemID or not getHouse() then return end
-  local e = house.items[itemID]
+  local e = itemID and getHouse() and house.items[itemID]
+  if diag and tooltip == GameTooltip then
+    print(TITLE .. " diag : objet " .. tostring(itemID) .. " via " .. tostring(diagSource or "Blizzard")
+      .. (not getHouse() and " | pas de données" or e and e[1] and " | en vente" or " | pas en vente"))
+  end
   if not e or not e[1] then return end -- pas en vente : rien dans l'infobulle
   -- une seule ligne : fraîcheur des données + prix min actuel (détails : Alt+clic)
   tooltip:AddDoubleLine(TITLE .. GREY .. " · il y a " .. ageText(house.ts) .. "|r", money(e[1]), 1, 1, 1, 1, 1, 1)
   tooltip:Show()
+  if diag and tooltip == GameTooltip and C_Timer then
+    C_Timer.After(0.5, function()
+      if tooltip:IsShown() then
+        print(TITLE .. " diag : 0,5 s après, ligne " .. (hasOurLine(tooltip) and "toujours là" or "EFFACÉE par un autre addon")
+          .. " (" .. tooltip:NumLines() .. " lignes)")
+      end
+    end)
+  end
 end
 
 local function itemIDFromTooltip(tooltip, data)
@@ -182,7 +205,7 @@ for _, tt in ipairs({ GameTooltip, ItemRefTooltip }) do
     if done[self] or (self.IsForbidden and self:IsForbidden()) then return end
     done[self] = true
     local ok, id = pcall(itemIDFromTooltip, self)
-    if ok and id then onItemTooltip(self, id) end
+    if ok and id then diagSource = "filet"; onItemTooltip(self, id); diagSource = nil end
   end)
 end
 
@@ -917,6 +940,9 @@ SlashCmdList.BZTERMINAL = function(msg)
     openMain({ tab = "deals" })
   elseif cmd:find("^fav") then
     openMain({ tab = "fav" })
+  elseif cmd == "diag" then
+    diag = not diag
+    print(TITLE .. " diag " .. (diag and "activé : survole des objets puis refais /bz diag pour arrêter" or "désactivé"))
   elseif cmd == "statut" or cmd == "status" then
     status()
   else
