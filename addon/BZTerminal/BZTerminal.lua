@@ -136,7 +136,10 @@ end
 
 -- ===================================================================== infobulle
 
+local done = setmetatable({}, { __mode = "k" }) -- infobulles déjà traitées (remis à zéro quand elles se vident)
+
 local function addPrices(tooltip, itemID)
+  done[tooltip] = true
   if not itemID or not getHouse() then return end
   local e = house.items[itemID]
   if not e or not e[1] then return end -- pas en vente : rien dans l'infobulle
@@ -170,6 +173,18 @@ else
   end
 end
 GameTooltip:HookScript("OnHide", function() hoverID = nil end)
+
+-- Filet de sécurité : si un autre addon (ex. Auctionator et sa valeur de désenchantement) plante ou
+-- coupe la chaîne avant nous, on ajoute notre ligne à l'affichage suivant de l'infobulle.
+for _, tt in ipairs({ GameTooltip, ItemRefTooltip }) do
+  tt:HookScript("OnTooltipCleared", function(self) done[self] = nil end)
+  tt:HookScript("OnUpdate", function(self)
+    if done[self] or (self.IsForbidden and self:IsForbidden()) then return end
+    done[self] = true
+    local ok, id = pcall(itemIDFromTooltip, self)
+    if ok and id then onItemTooltip(self, id) end
+  end)
+end
 
 local function status()
   if not getHouse() then
