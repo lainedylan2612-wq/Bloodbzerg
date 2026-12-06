@@ -593,19 +593,36 @@ local function setDays(days)
   if main.current then selectItem(main.current, true) end
 end
 
+-- Maj+clic : envoie l'objet là où un lien est attendu (chat ouvert, recherche de l'HV ou d'Auctionator)
+local function sendLink(id)
+  local link = itemLink(id)
+  if not link then return end
+  main.inserting = true -- notre propre lien : ne pas relancer de recherche dans le terminal
+  -- notre champ de recherche ne doit pas garder le clavier, sinon l'HV et Auctionator ignorent le lien
+  if main.search:HasFocus() then main.search:ClearFocus() end
+  if ChatFrameUtil and ChatFrameUtil.InsertLink then
+    ChatFrameUtil.InsertLink(link)
+  elseif ChatEdit_InsertLink then
+    ChatEdit_InsertLink(link)
+  end
+  main.inserting = false
+  -- filet : si le chat n'est pas ouvert, on remplit nous-mêmes la recherche de l'HV de Blizzard
+  local chatOpen = ChatEdit_GetActiveWindow and ChatEdit_GetActiveWindow()
+  local name = nameOf(id)
+  if chatOpen or not name or (AuctionatorShoppingFrame and AuctionatorShoppingFrame:IsVisible()) then return end
+  local sb = AuctionHouseFrame and AuctionHouseFrame:IsVisible() and AuctionHouseFrame.SearchBar
+  if sb and sb.SearchBox and sb.SearchBox.SetText then
+    sb.SearchBox:SetText(name)
+  elseif BrowseName and BrowseName:IsVisible() then -- ancienne HV
+    BrowseName:SetText(name)
+  end
+end
+
 local function rowClick(row, button)
   local id = row.id
   if not id then return end
   if button == "RightButton" then return toggleFav(id) end
-  if IsShiftKeyDown() then
-    local link = itemLink(id)
-    if link and ChatEdit_InsertLink then
-      main.inserting = true -- notre propre lien : ne pas relancer de recherche
-      ChatEdit_InsertLink(link)
-      main.inserting = false
-    end
-    return
-  end
+  if IsShiftKeyDown() then return sendLink(id) end
   if IsControlKeyDown() then
     local link = itemLink(id)
     if link and DressUpItemLink then DressUpItemLink(link) end
@@ -803,6 +820,16 @@ local function createMain()
   d.icon:SetAllPoints()
   iconBtn:SetScript("OnEnter", function(self) if f.current then showItemTooltip(self, f.current) end end)
   iconBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  iconBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  iconBtn:SetScript("OnClick", function()
+    if not f.current then return end
+    if IsShiftKeyDown() then
+      sendLink(f.current)
+    elseif IsControlKeyDown() and DressUpItemLink then
+      local link = itemLink(f.current)
+      if link then DressUpItemLink(link) end
+    end
+  end)
 
   d.star = CreateFrame("Button", nil, B)
   d.star:SetSize(22, 22)
