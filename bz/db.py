@@ -96,9 +96,20 @@ def ingest(con, ah_key, ts, auctions, last_modified=None):
 
     sold = Counter()
     if prev:  # pas d'estimation au tout premier snapshot
+        # Une annonce disparue n'est pas forcément vendue : souvent le vendeur l'a retirée pour la
+        # remettre moins cher. Si une nouvelle annonce du même objet et de la même quantité est
+        # apparue, on considère que c'est une re-mise en vente (mesuré : ~60 % des disparitions).
+        fresh = defaultdict(Counter)  # objet -> quantité -> nombre de nouvelles annonces
+        for aid, (it, q, *_rest) in cur.items():
+            if aid not in prev:
+                fresh[it][q] += 1
         for aid, r in prev.items():
             if aid not in cur and r["time_left"] in SOLD_TIME_LEFT:
-                sold[r["item_id"]] += r["quantity"]
+                it, q = r["item_id"], r["quantity"]
+                if fresh[it][q] > 0:
+                    fresh[it][q] -= 1
+                else:
+                    sold[it] += q
 
     rows = []
     for item in set(count) | set(sold):

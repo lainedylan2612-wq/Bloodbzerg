@@ -70,6 +70,7 @@ def export(out: Path, db=None):
             dump(out / "api" / "items" / ah / f"{b}.json", items)
 
         board["min7"] = typical_min(con, ah, board["ts"])
+        board["liq"] = liquidity(con, ah, board["ts"])
         lua_houses.append((h, board, addon_history(con, ah, board["ts"])))
 
     ids = set()
@@ -116,36 +117,66 @@ def typical_min(con, ah, now, days=7):
 
 
 def addon_history(con, ah, now):
-    """Historique compact par objet : "age:min:med:vol;..." en base 36, du plus ancien au plus récent.
-    age = heures avant `now` ; vol = unités vendues (estimées) dans la tranche.
-    `med` est laissé vide quand médiane == min, `:vol` est omis quand il vaut 0 (ex. "a:b", "a:b::c")."""
-    pts = defaultdict(dict)  # item -> bucket -> [ts_max, min, [medianes], ventes]
+    """Historique compact par objet : "age:min:med;age:min:med;..." en base 36, du plus ancien au plus récent.
+    age = heures avant `now` ; `:med` est omis quand médiane == min."""
+    pts = defaultdict(dict)  # item -> bucket -> [ts_max, min, [medianes]]
     fine_since = now - ADDON_FINE_DAYS * 86400
-    for iid, ts, mn, med, sold in con.execute(
-            """SELECT item_id, ts, min_unit, median_unit, sold_qty_est FROM item_stats
+    for iid, ts, mn, med in con.execute(
+            """SELECT item_id, ts, min_unit, median_unit FROM item_stats
                WHERE ah_key=? AND ts>=? AND min_unit>0 ORDER BY ts""", (ah, now - ADDON_HISTORY_DAYS * 86400)):
         step = 21600 if ts >= fine_since else 86400
-        p = pts[iid].setdefault((step, ts // step), [ts, mn, [], 0])
+        p = pts[iid].setdefault((step, ts // step), [ts, mn, []])
         p[0], p[1] = ts, min(p[1], mn)
         if med:
             p[2].append(med)
-        p[3] += sold or 0
     hist = {}
     for iid, buckets in pts.items():
         if len(buckets) < 2:
             continue
         out = []
-        for ts, mn, meds, vol in sorted(buckets.values()):
+        for ts, mn, meds in sorted(buckets.values()):
             med = round(sum(meds) / len(meds)) if meds else mn
-            s = f"{b36(round((now - ts) / 3600))}:{b36(mn)}"
-            m = b36(med) if med != mn else ""
-            if vol > 0:
-                s += f":{m}:{b36(vol)}"
-            elif m:
-                s += f":{m}"
-            out.append(s)
+            out.append(f"{b36(round((now - ts) / 3600))}:{b36(mn)}" + (f":{b36(med)}" if med != mn else ""))
         hist[iid] = ";".join(out)
     return hist
+
+
+LIQ_DAYS = 7
+SALES_FIX_TS = 1796570000  # 06/12/2026 : l'estimation des ventes ignore désormais les re-mises en vente
+
+
+def liquidity(con, ah, now, days=LIQ_DAYS):
+    """Note de liquidité par objet sur `days` jours : 0 = morte, 1 = lente, 2 = liquide, 3 = très liquide.
+    Combine la régularité (part des tranches de 6 h avec au moins une vente) et la rotation
+    (part du stock en vente qui part chaque jour)."""
+    since = now - days * 86400
+    if now - SALES_FIX_TS >= 86400:  # ventes estimées sans les re-mises en vente : seulement depuis le correctif
+        since = max(since, SALES_FIX_TS)
+        days = (now - since) / 86400
+    slots = {ts // 21600 for (ts,) in con.execute("SELECT ts FROM snapshots WHERE ah_key=? AND ts>?", (ah, since))}
+    if not slots:
+        return {}
+    active, sold, qty = defaultdict(set), defaultdict(int), defaultdict(list)
+    for iid, ts, q, s in con.execute(
+            "SELECT item_id, ts, qty, sold_qty_est FROM item_stats WHERE ah_key=? AND ts>?", (ah, since)):
+        if s:
+            active[iid].add(ts // 21600)
+            sold[iid] += s
+        if q:
+            qty[iid].append(q)
+    out = {}
+    for iid in set(qty) | set(active):
+        reg = len(active[iid]) / len(slots)
+        stock = sum(qty[iid]) / len(qty[iid]) if qty[iid] else 0
+        turn = sold[iid] / days / stock if stock else 0
+        out[iid] = (3 if reg >= LIQ_REG[3] and turn >= LIQ_TURN[3] else
+                    2 if reg >= LIQ_REG[2] and turn >= LIQ_TURN[2] else
+                    1 if reg > 0 else 0)
+    return out
+
+
+LIQ_REG = {3: 0.75, 2: 0.35}    # seuils de régularité
+LIQ_TURN = {3: 0.10, 2: 0.03}   # seuils de rotation (part du stock vendue par jour)
 
 
 QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDARY": 5, "ARTIFACT": 6,
@@ -153,7 +184,7 @@ QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDA
 
 
 def write_lua(path: Path, houses, names=None):
-    """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h},
+    """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h, min habituel 7j, liquidité 0-3},
     l'historique des prix (hist) pour la courbe, et les noms {nom, qualité} pour la recherche."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
              f"  generated = {int(time.time())},", "  names = {"]
@@ -166,10 +197,10 @@ def write_lua(path: Path, houses, names=None):
         faction = "Horde" if "Horde" in name else "Alliance" if "Alliance" in name else "Neutral"
         lines.append(f"    [{lua_str(h['key'])}] = {{ name = {lua_str(name)}, faction = {lua_str(faction)}, "
                      f"ts = {board['ts']}, items = {{")
-        min7 = board.get("min7", {})
+        min7, liq = board.get("min7", {}), board.get("liq", {})
         for r in board["rows"]:
             vals = [r["min"], r["med"], round(r["med7"]) if r["med7"] else None, r["sold24"], r["min_prev"],
-                    min7.get(r["id"])]
+                    min7.get(r["id"]), liq.get(r["id"])]
             while vals and vals[-1] is None:  # pas de « nil » inutiles en fin de liste
                 vals.pop()
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")

@@ -97,21 +97,29 @@ local function change24(e)
 end
 
 -- affaire : prix min actuel <= 70 % du prix min habituel (médiane des prix min sur 7 j), objet qui se vend
+-- liquidité sur 7 jours (calculée par l'export) : 0 = morte, 1 = lente, 2 = liquide, 3 = très liquide
+local LIQ = { [0] = { "Morte", "|cffff5555" }, [1] = { "Lente", "|cffffa028" },
+              [2] = { "Liquide", "|cffa8e070" }, [3] = { "Très liquide", "|cff40d040" } }
+
+local function liquid(e) -- l'objet se revend-il ? (repli sur les ventes 24 h si l'info manque)
+  if e[7] then return e[7] >= 2 end
+  return e[4] and e[4] > 0
+end
+
 local function dealRatio(e)
-  local mn, ref, sold = e[1], e[6], e[4]
-  if mn and ref and ref > 0 and sold and sold > 0 and mn <= ref * DEAL_RATIO then return mn / ref end
+  local mn, ref = e[1], e[6]
+  if mn and ref and ref > 0 and liquid(e) and mn <= ref * DEAL_RATIO then return mn / ref end
 end
 
 local function parseHistory(h, id)
   local s = h.hist and h.hist[id]
   if not s then return nil end
   local pts = {}
-  for seg in s:gmatch("[^;]+") do -- "age:min:med:ventes" (med et ventes facultatifs)
-    local age, mn, med, vol = seg:match("^(%w+):(%w+):?(%w*):?(%w*)$")
+  for seg in s:gmatch("[^;]+") do -- "age:min:med" (med facultatif)
+    local age, mn, med = seg:match("^(%w+):(%w+):?(%w*)")
     if age then
       local m = tonumber(mn, 36)
-      pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m,
-                        vol = vol ~= "" and tonumber(vol, 36) or 0 }
+      pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m }
     end
   end
   return pts
@@ -232,8 +240,7 @@ end
 local C_MIN, C_MED = { 1, 0.63, 0.16, 1 }, { 0.45, 0.65, 1, 0.9 }
 
 local function pointText(p)
-  return format("%s   %smin|r %s   |cff73a6ffméd.|r %s   |cff8fbf8f~%d vendus/%s|r", date("%d/%m %Hh", p.t), AMBER,
-                money(p.min), money(p.med), p.vol or 0, p.t >= house.ts - 7 * 86400 - 3600 and "6 h" or "jour")
+  return format("%s   %smin|r %s   |cff73a6ffméd.|r %s", date("%d/%m %Hh", p.t), AMBER, money(p.min), money(p.med))
 end
 
 local function chartLine(ch, n)
@@ -305,13 +312,12 @@ local function createChart(parent, w, h)
 
   local legend = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   legend:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 5)
-  legend:SetText(AMBER .. "Min|r   |cff73a6ffMédiane|r   |cff8fbf8fVentes est.|r") -- court : l'info au survol est à droite
+  legend:SetText(AMBER .. "—|r Prix min   |cff73a6ff—|r Médiane")
   ch.info = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ch.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
   ch.empty = c:CreateFontString(nil, "OVERLAY", "GameFontDisable")
   ch.empty:SetPoint("CENTER")
 
-  ch.bars = {} -- volume vendu (estimé) : barres en bas du graphique
   ch.cursor = c:CreateTexture(nil, "OVERLAY") -- repère vertical au survol
   ch.cursor:SetColorTexture(1, 1, 1, 0.35)
   ch.cursor:SetSize(1, h)
@@ -342,7 +348,6 @@ end
 -- dessine les points des `days` derniers jours ; renvoie la variation du prix min sur la période
 local function renderChart(ch, pts, days)
   for _, l in ipairs(ch.lines) do l:Hide() end
-  for _, b in ipairs(ch.bars) do b:Hide() end
   ch.cursor:Hide()
   local view, tmin = {}, house.ts - days * 86400
   for _, p in ipairs(pts or {}) do
@@ -376,26 +381,6 @@ local function renderChart(ch, pts, days)
   end
   for i, label in ipairs(ch.xlabels) do
     label:SetText(date(days <= 7 and "%d/%m %Hh" or "%d/%m", t0 + (t1 - t0) * (i - 1) / 2))
-  end
-  -- ventes : barres sur le quart inférieur, largeur = une tranche (6 h sur 7 j, 1 jour au-delà)
-  local vmax = 0
-  for _, p in ipairs(view) do vmax = math.max(vmax, p.vol or 0) end
-  if vmax > 0 then
-    local bw = math.max(2, math.min(14, ch.w / #view * 0.6))
-    for i, p in ipairs(view) do
-      if (p.vol or 0) > 0 then
-        local b = ch.bars[i]
-        if not b then
-          b = ch.frame:CreateTexture(nil, "BORDER")
-          b:SetColorTexture(0.56, 0.75, 0.56, 0.35)
-          ch.bars[i] = b
-        end
-        b:ClearAllPoints()
-        b:SetSize(bw, math.max(1, p.vol / vmax * ch.h * 0.25))
-        b:SetPoint("BOTTOM", ch.frame, "BOTTOMLEFT", ch.sx(p.t), 0)
-        b:Show()
-      end
-    end
   end
   local n = drawSeries(ch, view, "med", C_MED, 0)
   drawSeries(ch, view, "min", C_MIN, n)
@@ -576,7 +561,8 @@ function selectItem(id, keepRecent)
   d.v[1]:SetText(e and e[1] and money(e[1]) or GREY .. "pas en vente|r")
   d.v[2]:SetText(money(e and e[6]))
   d.v[3]:SetText(money(e and e[3]))
-  d.v[4]:SetText(e and e[4] and e[4] > 0 and tostring(e[4]) or GREY .. "—|r")
+  local lq = e and e[7] and LIQ[e[7]]
+  d.v[4]:SetText(lq and (lq[2] .. lq[1] .. "|r") or GREY .. "—|r")
   local sub = {}
   local c24 = change24(e)
   if c24 then sub[#sub + 1] = "Prix min sur 24 h : " .. pctText(c24) end
@@ -841,7 +827,7 @@ local function createMain()
   d.sub:SetJustifyH("LEFT")
 
   d.v = {}
-  local labels = { "Prix min", "Prix min habituel", "Médiane annonces", "Ventes 24 h (est.)" }
+  local labels = { "Prix min", "Prix min habituel", "Médiane annonces", "Liquidité (7 j)" }
   local colW = RW / 4
   for i, txt in ipairs(labels) do
     local l = B:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
