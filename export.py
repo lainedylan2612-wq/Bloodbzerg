@@ -116,26 +116,34 @@ def typical_min(con, ah, now, days=7):
 
 
 def addon_history(con, ah, now):
-    """Historique compact par objet : "age:min:med;age:min:med;..." en base 36, du plus ancien au plus récent.
-    age = heures avant `now` ; `:med` est omis quand médiane == min."""
-    pts = defaultdict(dict)  # item -> bucket -> [ts_max, min, [medianes]]
+    """Historique compact par objet : "age:min:med:vol;..." en base 36, du plus ancien au plus récent.
+    age = heures avant `now` ; vol = unités vendues (estimées) dans la tranche.
+    `med` est laissé vide quand médiane == min, `:vol` est omis quand il vaut 0 (ex. "a:b", "a:b::c")."""
+    pts = defaultdict(dict)  # item -> bucket -> [ts_max, min, [medianes], ventes]
     fine_since = now - ADDON_FINE_DAYS * 86400
-    for iid, ts, mn, med in con.execute(
-            """SELECT item_id, ts, min_unit, median_unit FROM item_stats
+    for iid, ts, mn, med, sold in con.execute(
+            """SELECT item_id, ts, min_unit, median_unit, sold_qty_est FROM item_stats
                WHERE ah_key=? AND ts>=? AND min_unit>0 ORDER BY ts""", (ah, now - ADDON_HISTORY_DAYS * 86400)):
         step = 21600 if ts >= fine_since else 86400
-        p = pts[iid].setdefault((step, ts // step), [ts, mn, []])
+        p = pts[iid].setdefault((step, ts // step), [ts, mn, [], 0])
         p[0], p[1] = ts, min(p[1], mn)
         if med:
             p[2].append(med)
+        p[3] += sold or 0
     hist = {}
     for iid, buckets in pts.items():
         if len(buckets) < 2:
             continue
         out = []
-        for ts, mn, meds in sorted(buckets.values()):
+        for ts, mn, meds, vol in sorted(buckets.values()):
             med = round(sum(meds) / len(meds)) if meds else mn
-            out.append(f"{b36(round((now - ts) / 3600))}:{b36(mn)}" + (f":{b36(med)}" if med != mn else ""))
+            s = f"{b36(round((now - ts) / 3600))}:{b36(mn)}"
+            m = b36(med) if med != mn else ""
+            if vol > 0:
+                s += f":{m}:{b36(vol)}"
+            elif m:
+                s += f":{m}"
+            out.append(s)
         hist[iid] = ";".join(out)
     return hist
 

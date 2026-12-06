@@ -106,9 +106,13 @@ local function parseHistory(h, id)
   local s = h.hist and h.hist[id]
   if not s then return nil end
   local pts = {}
-  for age, mn, med in s:gmatch("(%w+):(%w+):?(%w*)") do
-    local m = tonumber(mn, 36)
-    pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m }
+  for seg in s:gmatch("[^;]+") do -- "age:min:med:ventes" (med et ventes facultatifs)
+    local age, mn, med, vol = seg:match("^(%w+):(%w+):?(%w*):?(%w*)$")
+    if age then
+      local m = tonumber(mn, 36)
+      pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m,
+                        vol = vol ~= "" and tonumber(vol, 36) or 0 }
+    end
   end
   return pts
 end
@@ -228,7 +232,8 @@ end
 local C_MIN, C_MED = { 1, 0.63, 0.16, 1 }, { 0.45, 0.65, 1, 0.9 }
 
 local function pointText(p)
-  return format("%s   %smin|r %s   |cff73a6ffméd.|r %s", date("%d/%m %Hh", p.t), AMBER, money(p.min), money(p.med))
+  return format("%s   %smin|r %s   |cff73a6ffméd.|r %s   |cff8fbf8f~%d vendus/%s|r", date("%d/%m %Hh", p.t), AMBER,
+                money(p.min), money(p.med), p.vol or 0, p.t >= house.ts - 7 * 86400 - 3600 and "6 h" or "jour")
 end
 
 local function chartLine(ch, n)
@@ -300,12 +305,13 @@ local function createChart(parent, w, h)
 
   local legend = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   legend:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 5)
-  legend:SetText(AMBER .. "—|r Prix min   |cff73a6ff—|r Médiane")
+  legend:SetText(AMBER .. "Min|r   |cff73a6ffMédiane|r   |cff8fbf8fVentes est.|r") -- court : l'info au survol est à droite
   ch.info = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ch.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
   ch.empty = c:CreateFontString(nil, "OVERLAY", "GameFontDisable")
   ch.empty:SetPoint("CENTER")
 
+  ch.bars = {} -- volume vendu (estimé) : barres en bas du graphique
   ch.cursor = c:CreateTexture(nil, "OVERLAY") -- repère vertical au survol
   ch.cursor:SetColorTexture(1, 1, 1, 0.35)
   ch.cursor:SetSize(1, h)
@@ -336,6 +342,7 @@ end
 -- dessine les points des `days` derniers jours ; renvoie la variation du prix min sur la période
 local function renderChart(ch, pts, days)
   for _, l in ipairs(ch.lines) do l:Hide() end
+  for _, b in ipairs(ch.bars) do b:Hide() end
   ch.cursor:Hide()
   local view, tmin = {}, house.ts - days * 86400
   for _, p in ipairs(pts or {}) do
@@ -369,6 +376,26 @@ local function renderChart(ch, pts, days)
   end
   for i, label in ipairs(ch.xlabels) do
     label:SetText(date(days <= 7 and "%d/%m %Hh" or "%d/%m", t0 + (t1 - t0) * (i - 1) / 2))
+  end
+  -- ventes : barres sur le quart inférieur, largeur = une tranche (6 h sur 7 j, 1 jour au-delà)
+  local vmax = 0
+  for _, p in ipairs(view) do vmax = math.max(vmax, p.vol or 0) end
+  if vmax > 0 then
+    local bw = math.max(2, math.min(14, ch.w / #view * 0.6))
+    for i, p in ipairs(view) do
+      if (p.vol or 0) > 0 then
+        local b = ch.bars[i]
+        if not b then
+          b = ch.frame:CreateTexture(nil, "BORDER")
+          b:SetColorTexture(0.56, 0.75, 0.56, 0.35)
+          ch.bars[i] = b
+        end
+        b:ClearAllPoints()
+        b:SetSize(bw, math.max(1, p.vol / vmax * ch.h * 0.25))
+        b:SetPoint("BOTTOM", ch.frame, "BOTTOMLEFT", ch.sx(p.t), 0)
+        b:Show()
+      end
+    end
   end
   local n = drawSeries(ch, view, "med", C_MED, 0)
   drawSeries(ch, view, "min", C_MIN, n)
