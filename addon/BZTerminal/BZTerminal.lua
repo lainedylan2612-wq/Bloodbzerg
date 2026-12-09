@@ -186,6 +186,7 @@ local function initSaved()
     saved.favClosed = saved.favClosed or {}   -- catégories de favoris repliées
     saved.dealClosed = saved.dealClosed or {} -- catégories d'affaires repliées
     saved.refClosed = saved.refClosed or {}   -- catégories de refuges repliées
+    saved.snipeClosed = saved.snipeClosed or {} -- catégories du snipe repliées
   end
   return saved
 end
@@ -2204,16 +2205,20 @@ local function snipeAlert(id, r)
 end
 
 -- résultat d'une recherche : renvoie true si c'était une recherche du scan (le panneau d'achat l'ignore alors)
+-- Le serveur répond parfois d'abord avec un vieux résultat en cache, puis avec le vrai : on prend en compte
+-- toutes les réponses pour un objet suivi (la dernière gagne), pas seulement la première.
 local function snipeGot(id, key)
-  if not id or snipe.querying ~= id then return false end
-  snipe.querying = nil
+  if not id then return false end
+  local mine = snipe.querying == id
+  if not (mine or snipe.res[id] or snipe.sent[id]) then return false end
+  if mine then snipe.querying = nil end
   local r = key and readItem(id, key) or readCommodity(id)
   r.at = GetTime()
   snipe.res[id] = r
   if r.opp then snipeAlert(id, r) end
   if snipeRender then snipeRender() end
   if snipe.want == id then return false end -- tu viens de cliquer cet objet : le panneau d'achat le prend aussi
-  return true
+  return mine
 end
 
 local function snipeBusy() return buy.pending or buy.quote end
@@ -2277,14 +2282,27 @@ end
 function snipeRender()
   local ui = snipe.ui
   if not ui then return end
-  local list = snipeSorted()
-  snipe.list = list
+  local sorted = snipeSorted()
+  local items = {}
+  for i, id in ipairs(sorted) do items[i] = { id = id } end
+  local list = {}
+  -- par type d'objet, catégorie de la meilleure occasion en premier
+  addGrouped(list, items, initSaved().snipeClosed, true)
+  snipe.list, ui.list = list, list
   snipe.offset = math.max(0, math.min(snipe.offset, #list - SNIPE_ROWS))
   for i = 1, SNIPE_ROWS do
-    local row, id = ui.rows[i], list[i + snipe.offset]
+    local row, it = ui.rows[i], list[i + snipe.offset]
+    local id = it and it.id
     local r = id and snipe.res[id]
-    row.id = id
-    if r then
+    row.id, row.header = id or false, it and it.header or false
+    row.name:SetWidth(row.header and 300 or 130)
+    if row.header then
+      row.name:SetText(it.text)
+      row.right:SetText("")
+      row.bg:Hide()
+      row.sel:Hide()
+      row:Show()
+    elseif r then
       row.name:SetText(coloredName(id))
       local pc = r.pct >= 0 and format("%s+%d %%|r", GREY, floor(r.pct + 0.5))
                  or format("%s%d %%|r", r.pct <= -15 and GREEN or "|cffdddddd", floor(r.pct + 0.5))
@@ -2296,7 +2314,7 @@ function snipeRender()
       row:Hide()
     end
   end
-  ui.empty:SetShown(#list == 0)
+  ui.empty:SetShown(#sorted == 0)
   local s = snipe.sel and snipe.res[snipe.sel]
   if s and s.kind == "i" then
     ui.selText:SetText(format("%s : %s%s|r · revente ~%s · gain %s%s|r", coloredName(snipe.sel), AMBER, money(s.buyout),
@@ -2350,13 +2368,21 @@ local function showInAH(id, r)
 end
 
 local function snipeClick(row, btn)
+  if row.header then -- titre de catégorie : replier / déplier
+    local closed = initSaved().snipeClosed
+    closed[row.header] = not closed[row.header] or nil
+    return snipeRender()
+  end
   local id = row.id
   local r = id and snipe.res[id]
   if not r then return end
   if btn == "RightButton" then return openItem(id) end
   snipe.sel = id
   showInAH(id, r)
-  if r.kind == "c" then
+  if r.kind ~= "c" then
+    snipe.want = id
+    sendQuery(id) -- vérifie tout de suite le prix (l'annonce a peut-être déjà été achetée)
+  else
     -- marchandise : ouvre le panneau d'achat avec le carnet du scan, et redemande un carnet frais
     if not buy.ui then createBuy() end
     buy.id, buy.book, buy.pending, buy.quote = id, r.book, nil, nil
@@ -2377,6 +2403,14 @@ local function snipeBuyItem()
   local cap = initSaved().buyCap or 500000
   if r.buyout > cap then return snipe.ui.selText:SetText(RED .. "Au-dessus de ton plafond (" .. money(cap) .. ", /bz plafond <po>).|r") end
   if r.buyout > GetMoney() then return snipe.ui.selText:SetText(RED .. "Pas assez d'or.|r") end
+  if GetTime() - r.at > 10 then -- prix trop ancien : on revérifie avant d'acheter
+    snipe.want = id
+    sendQuery(id)
+    return snipe.ui.selText:SetText(AMBER .. "Vérification du prix... reclique « Acheter » dans un instant.|r")
+  end
+  if not r.opp then
+    return snipe.ui.selText:SetText(RED .. "Ce n'est plus une occasion à ce prix (" .. money(r.buyout) .. ").|r")
+  end
   AHC.PlaceBid(r.auctionID, r.buyout)
   print(format("%s : achat de %s pour %s envoyé.", TITLE, coloredName(id), money(r.buyout)))
   snipe.res[id], snipe.sel = nil, nil
