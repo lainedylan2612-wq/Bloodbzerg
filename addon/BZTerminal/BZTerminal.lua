@@ -127,6 +127,28 @@ local function parseHistory(h, id)
   return pts
 end
 
+-- profil « quand vendre » : prof[id] = "jours:grille 28 car.:activité 11 car." (voir bz/profile.py)
+local B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+local function parseProfile(h, id)
+  local s = h.prof and h.prof[id]
+  if not s then return nil end
+  local days, grid, act = s:match("^(%d+):(%w+):([%w_]+)$")
+  if not days then days, grid, act = s:match("^(%d+):([%w_]+):([%w_]+)$") end
+  if not days then return nil end
+  local p = { days = tonumber(days), cell = {}, actBand = {}, actDow = {} }
+  for i = 1, 28 do
+    local c = grid:sub(i, i)
+    local v = B36:find(c, 1, true)
+    p.cell[i] = v and (v - 1 - 17) * 2 or nil -- écart en % par rapport à la moyenne de l'objet
+  end
+  for i = 1, 11 do
+    local v = B36:find(act:sub(i, i), 1, true)
+    v = v and (v - 1) / 10 or nil
+    if i <= 4 then p.actBand[i] = v else p.actDow[i - 4] = v end
+  end
+  return p
+end
+
 -- recherche insensible à la casse et aux accents
 local ACC = { ["à"] = "a", ["â"] = "a", ["ä"] = "a", ["é"] = "e", ["è"] = "e", ["ê"] = "e", ["ë"] = "e",
               ["î"] = "i", ["ï"] = "i", ["ô"] = "o", ["ö"] = "o", ["ù"] = "u", ["û"] = "u", ["ü"] = "u",
@@ -391,6 +413,143 @@ local function renderChart(ch, pts, days)
   return (view[#view].min / view[1].min - 1) * 100
 end
 
+-- ===================================================================== quand vendre
+local DOWS = { "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim" }
+local DOW_LONG = { "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche" }
+local BANDS = { "Nuit 0-6 h", "Matin 6-12 h", "Après-midi 12-18 h", "Soir 18-24 h" }
+local BAND_LONG = { "la nuit (0-6 h", "le matin (6-12 h", "l'après-midi (12-18 h", "le soir (18-24 h" }
+local WHEN_MIN_SPREAD = 4    -- écart (%) en dessous duquel on ne conseille rien
+local WHEN_DOW_DAYS = 21     -- jours de relevés avant de conseiller un jour de la semaine
+
+local function pctShort(v)
+  if not v then return GREY .. "·|r" end
+  return format("%s%+d %%|r", v > 0 and GREEN or v < 0 and RED or "|cffcccccc", v)
+end
+
+-- moyenne des cases disponibles d'une ligne ou d'une colonne
+local function marginal(p, dow, band)
+  local s, n = 0, 0
+  for d = 1, 7 do
+    for b = 1, 4 do
+      local v = p.cell[(d - 1) * 4 + b]
+      if v and (not dow or d == dow) and (not band or b == band) then s, n = s + v, n + 1 end
+    end
+  end
+  return n > 0 and s / n or nil
+end
+
+local function bestWorst(values, count)
+  local best, worst
+  for i = 1, count do
+    local v = values[i]
+    if v then
+      if not best or v > values[best] then best = i end
+      if not worst or v < values[worst] then worst = i end
+    end
+  end
+  return best, worst
+end
+
+local function renderWhen(w, id)
+  local p = parseProfile(house, id)
+  for _, c in ipairs(w.cells) do c.bg:Hide(); c.txt:SetText("") end
+  if not p then
+    w.advice:SetText(GREY .. "Pas encore assez de relevés pour cet objet (il faut qu'il soit en vente régulièrement).|r")
+    w.act:SetText("")
+    w.rel:SetText("")
+    return
+  end
+  for i = 1, 28 do
+    local v, c = p.cell[i], w.cells[i]
+    if v then
+      local k = math.min(1, math.abs(v) / 15) -- couleur pleine à ±15 %
+      if v >= 0 then c.bg:SetColorTexture(0.24, 0.86, 0.52, 0.08 + 0.5 * k)
+      else c.bg:SetColorTexture(1, 0.3, 0.3, 0.08 + 0.5 * k) end
+      c.bg:Show()
+    end
+    c.txt:SetText(pctShort(v))
+  end
+  -- conseil : moment de la journée (toutes semaines confondues), puis jour si assez de recul
+  local bandV, dowV = {}, {}
+  for b = 1, 4 do bandV[b] = marginal(p, nil, b) end
+  for d = 1, 7 do dowV[d] = marginal(p, d, nil) end
+  local lines = {}
+  local bb, bw = bestWorst(bandV, 4)
+  if bb and bandV[bb] - bandV[bw] >= WHEN_MIN_SPREAD then
+    lines[#lines + 1] = format("Moment de la journée : plutôt %s, %s), éviter %s, %s).", BAND_LONG[bb],
+                               pctShort(floor(bandV[bb] + 0.5)), BAND_LONG[bw], pctShort(floor(bandV[bw] + 0.5)))
+  else
+    lines[#lines + 1] = "Moment de la journée : pas d'écart notable, vends quand tu veux."
+  end
+  if p.days >= WHEN_DOW_DAYS then
+    local db, dw = bestWorst(dowV, 7)
+    if db and dowV[db] - dowV[dw] >= WHEN_MIN_SPREAD then
+      lines[#lines + 1] = format("Jour : plutôt le %s (%s), éviter le %s (%s).", DOW_LONG[db],
+                                 pctShort(floor(dowV[db] + 0.5)), DOW_LONG[dw], pctShort(floor(dowV[dw] + 0.5)))
+    else
+      lines[#lines + 1] = "Jour : pas d'écart notable entre les jours de la semaine."
+    end
+  else
+    lines[#lines + 1] = GREY .. "Jour de la semaine : conseil disponible après 3 semaines de relevés.|r"
+  end
+  w.advice:SetText(table.concat(lines, "\n"))
+  local parts = {}
+  for b = 1, 4 do
+    local v = p.actBand[b]
+    parts[#parts + 1] = format("%s %s", BANDS[b]:match("^(%S+)"), v and format("x%.1f", v) or "·")
+  end
+  w.act:SetText("Acheteurs (ventes vs moyenne) : " .. table.concat(parts, "   "))
+  w.rel:SetText(GREY .. format("Basé sur ~%d jours de relevés. Les cases montrent le prix min habituel à ce moment-là, "
+    .. "comparé à la moyenne de l'objet.%s|r", p.days, p.days < 14 and " Encore peu de recul : à prendre avec prudence." or ""))
+end
+
+local function createWhen(parent, w, h)
+  local f = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+  f:SetSize(w, h)
+  f:SetFrameLevel((parent:GetFrameLevel() or 1) + 20)
+  local bg = f:CreateTexture(nil, "BACKGROUND")
+  bg:SetAllPoints()
+  bg:SetColorTexture(0.05, 0.05, 0.05, 1) -- masque la courbe dessous
+  local W = { frame = f, cells = {} }
+  local LABEL_W, CELL_H = 44, 22
+  local cw = (w - LABEL_W) / 4
+  for b = 1, 4 do
+    local l = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    l:SetPoint("TOP", f, "TOPLEFT", LABEL_W + (b - 0.5) * cw, -2)
+    l:SetText(BANDS[b])
+  end
+  for d = 1, 7 do
+    local y = -18 - (d - 1) * (CELL_H + 2)
+    local l = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    l:SetPoint("LEFT", f, "TOPLEFT", 2, y - CELL_H / 2)
+    l:SetText(DOWS[d])
+    for b = 1, 4 do
+      local c = {}
+      c.bg = f:CreateTexture(nil, "ARTWORK")
+      c.bg:SetSize(cw - 3, CELL_H)
+      c.bg:SetPoint("TOPLEFT", LABEL_W + (b - 1) * cw, y)
+      c.txt = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      c.txt:SetPoint("CENTER", c.bg, "CENTER")
+      W.cells[(d - 1) * 4 + b] = c
+    end
+  end
+  local yTxt = -18 - 7 * (CELL_H + 2) - 6
+  W.advice = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  W.advice:SetPoint("TOPLEFT", 2, yTxt)
+  W.advice:SetPoint("RIGHT", f, "RIGHT", -2, 0)
+  W.advice:SetJustifyH("LEFT")
+  W.act = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  W.act:SetPoint("TOPLEFT", W.advice, "BOTTOMLEFT", 0, -6)
+  W.act:SetPoint("RIGHT", f, "RIGHT", -2, 0)
+  W.act:SetJustifyH("LEFT")
+  W.rel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  W.rel:SetPoint("TOPLEFT", W.act, "BOTTOMLEFT", 0, -6)
+  W.rel:SetPoint("RIGHT", f, "RIGHT", -2, 0)
+  W.rel:SetJustifyH("LEFT")
+  f:Hide()
+  return W
+end
+
 -- ===================================================================== fenêtre principale
 
 local W, H = 800, 470
@@ -620,15 +779,21 @@ function selectItem(id, keepRecent)
     end
     if n < 2 then days = 30 end
   end
-  d.b7:SetEnabled(days ~= 7)
-  d.b30:SetEnabled(days ~= 30)
+  local when = saved.view == "when"
+  d.b7:SetEnabled(when or days ~= 7)
+  d.b30:SetEnabled(when or days ~= 30)
+  d.bWhen:SetEnabled(not when)
   local p = renderChart(d.chart, pts, days)
-  d.period:SetText(p and ("Prix min sur " .. days .. " j : " .. pctText(p)) or "")
+  d.period:SetText(when and "Meilleur moment pour vendre (heure de Paris)"
+                   or p and ("Prix min sur " .. days .. " j : " .. pctText(p)) or "")
+  d.when.frame:SetShown(when)
+  if when then renderWhen(d.when, id) end
   updateRows()
 end
 
 local function setDays(days)
   initSaved().days = days
+  saved.view = "chart"
   if main.current then selectItem(main.current, true) end
 end
 
@@ -939,12 +1104,19 @@ local function createMain()
   d.b30:SetPoint("TOPRIGHT", 0, -96)
   d.b7 = button(B, "7 j", 46, 20, function() setDays(7) end)
   d.b7:SetPoint("RIGHT", d.b30, "LEFT", -4, 0)
+  d.bWhen = button(B, "Quand vendre", 96, 20, function()
+    saved.view = "when"
+    if f.current then selectItem(f.current, true) end
+  end)
+  d.bWhen:SetPoint("RIGHT", d.b7, "LEFT", -10, 0)
   d.period = B:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   d.period:SetPoint("TOPLEFT", 0, -100)
 
   local CL = 74                          -- marge gauche pour les prix de l'axe
   d.chart = createChart(B, RW - CL, H - 50 - 150 - 22)
   d.chart.frame:SetPoint("TOPLEFT", CL, -150)
+  d.when = createWhen(B, RW, H - 50 - 122)
+  d.when.frame:SetPoint("TOPLEFT", 0, -122)
 
   f.tab, f.offset, f.cursor, f.list = "search", 0, 1, {}
   for k, b in pairs(f.tabs) do b:SetEnabled(k ~= "search") end

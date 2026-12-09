@@ -13,6 +13,7 @@ from pathlib import Path
 
 from bz.api import ROOT
 from bz.db import connect
+from bz.profile import export_profiles
 
 BUCKETS = 100  # les historiques d'objets sont regroupés en 100 fichiers (id % 100)
 SITE_HISTORY_DAYS = 90
@@ -71,6 +72,7 @@ def export(out: Path, db=None):
 
         board["min7"] = typical_min(con, ah, board["ts"])
         board["liq"] = liquidity(con, ah, board["ts"])
+        board["prof"] = export_profiles(con, ah, {r["id"] for r in board["rows"]})
         lua_houses.append((h, board, addon_history(con, ah, board["ts"])))
 
     ids = set()
@@ -210,6 +212,9 @@ def write_lua(path: Path, houses, names=None):
             while vals and vals[-1] is None:  # pas de « nil » inutiles en fin de liste
                 vals.pop()
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")
+        lines.append("    }, prof = {")  # meilleur moment pour vendre (voir bz/profile.py)
+        for iid, p in sorted(board.get("prof", {}).items()):
+            lines.append(f'      [{iid}]="{p}",')
         lines.append("    }, hist = {")
         for iid in sorted(hist):
             lines.append(f'      [{iid}]="{hist[iid]}",')
