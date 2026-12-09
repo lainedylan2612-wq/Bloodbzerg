@@ -2301,7 +2301,8 @@ local function snipeStatus()
   local n, opp = 0, 0
   for _, r in pairs(snipe.res) do if not r.none then n = n + 1; if r.opp then opp = opp + 1 end end end
   local state
-  if snipe.paused then state = AMBER .. "En pause|r"
+  if snipe.paused and not snipe.started then state = GREY .. "Clique « Lancer » pour démarrer le scan|r"
+  elseif snipe.paused then state = AMBER .. "En pause|r"
   elseif snipeBusy() then state = AMBER .. "En pause pendant ton achat|r"
   elseif snipe.idx < #snipe.targets then state = format("Tour %d · %d / %d objets", snipe.round or 1, snipe.idx, #snipe.targets)
   elseif snipe.cycleAt then
@@ -2310,7 +2311,7 @@ local function snipeStatus()
   ui.state:SetText(state)
   ui.count:SetText(format("%s%d occasion%s|r · %d sous le prix normal · %d suivis", opp > 0 and GREEN or GREY, opp,
                           opp > 1 and "s" or "", snipe.below or 0, n))
-  ui.pause:SetText(snipe.paused and "Reprendre" or "Pause")
+  ui.pause:SetText(not snipe.started and "Lancer" or snipe.paused and "Reprendre" or "Pause")
 end
 
 local function snipeSorted()
@@ -2527,11 +2528,12 @@ local function createSnipe()
   ui.count:SetPoint("TOPLEFT", 10, -46)
   ui.pause = button(f, "Pause", 80, 20, function()
     snipe.paused = not snipe.paused or nil
+    if not snipe.paused then snipe.started = true end
     snipeStatus()
   end)
   ui.pause:SetPoint("TOPRIGHT", -10, -28)
   ui.now = button(f, "Relancer", 80, 20, function()
-    snipe.paused, snipe.cycleAt, snipe.idx = nil, nil, #snipe.targets -- nouveau tour tout de suite
+    snipe.paused, snipe.started, snipe.cycleAt, snipe.idx = nil, true, nil, #snipe.targets -- nouveau tour tout de suite
     snipeStatus()
   end)
   ui.now:SetPoint("TOPRIGHT", ui.pause, "TOPLEFT", -4, 0)
@@ -2601,6 +2603,7 @@ local function snipeOpen()
   if not snipe.ui then createSnipe() end
   snipe.res, snipe.targets, snipe.idx, snipe.cycleAt, snipe.round = {}, {}, 0, nil, 0
   snipe.querying, snipe.sel, snipe.want, snipe.offset = nil, nil, nil, 0
+  snipe.paused, snipe.started = true, nil -- le scan ne démarre que quand tu cliques « Lancer »
   snipe.ui.frame:Show()
   placeBuy()
   snipeRender()
