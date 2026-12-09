@@ -2025,11 +2025,21 @@ local function confirm()
   setStatus(GREY .. "Achat en cours...|r")
 end
 
+-- le panneau d'achat se met à droite de la liste de snipe si elle est ouverte, sinon à droite de l'HV
+local function placeBuy()
+  local f = buy.ui and buy.ui.frame
+  if not f then return end
+  f:ClearAllPoints()
+  local s = BZTerminalSnipe
+  if s and s:IsShown() then f:SetPoint("TOPLEFT", s, "TOPRIGHT", 4, 0)
+  elseif AuctionHouseFrame then f:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 4, 0)
+  else f:SetPoint("CENTER", 400, 0) end
+end
+
 local function createBuy()
   local f = CreateFrame("Frame", "BZTerminalBuy", AuctionHouseFrame or UIParent,
                         BackdropTemplateMixin and "BackdropTemplate" or nil)
   f:SetSize(270, 345)
-  if AuctionHouseFrame then f:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 4, 0) else f:SetPoint("CENTER", 400, 0) end
   if f.SetBackdrop then
     f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
                     edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
@@ -2098,20 +2108,386 @@ local function createBuy()
   ui.status:SetJustifyH("LEFT")
   f:Hide()
   buy.ui = ui
+  placeBuy()
+end
+
+-- ===================================================================== snipe en direct (HV)
+-- Tant que l'HV est ouverte, une liste à gauche du panneau d'achat interroge en boucle tes favoris, les
+-- affaires du terminal et les objets les plus échangés : une recherche à la fois (au rythme permis par le
+-- serveur), puis un nouveau tour toutes les 30 s. Les occasions rentables remontent en haut, en vert, avec
+-- un son. Clic : achat (marchandises via le panneau d'achat, autres objets via le bouton « Acheter »).
+local SNIPE_PERIOD = 30   -- un nouveau tour au plus toutes les 30 s
+local SNIPE_MAX = 80      -- objets surveillés par tour (/bz snipe <nombre> pour changer)
+local SNIPE_TIMEOUT = 4   -- secondes sans réponse : on passe à l'objet suivant
+local SNIPE_ROWS = 22
+local SNIPE_RH = 18
+local SNIPE_SORTS = { { sortOrder = Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price or 0,
+                        reverseSort = false } }
+
+local snipe = { res = {}, targets = {}, idx = 0, offset = 0, alerted = {} }
+
+local function itemKey(id)
+  if AHC.MakeItemKey then return AHC.MakeItemKey(id) end
+  return { itemID = id, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 }
+end
+
+local function sendQuery(id)
+  AHC.SendSearchQuery(itemKey(id), SNIPE_SORTS, true)
+end
+
+-- objets surveillés : favoris, puis affaires, puis les plus échangés (ventes/jour x prix)
+local function snipeTargets()
+  local h, s = getHouse(), initSaved()
+  local out, seen, max = {}, {}, s.snipeMax or SNIPE_MAX
+  if not h then return out end
+  local function add(id)
+    if #out < max and not seen[id] and resaleRef(entry(id)) then seen[id] = true; out[#out + 1] = id end
+  end
+  for id in pairs(s.fav) do add(id) end
+  local deals, rest = {}, {}
+  for id, e in pairs(h.items) do
+    if dealInfo(e) then deals[#deals + 1] = id
+    elseif e[7] and e[7] >= 2 and e[8] then rest[#rest + 1] = id end
+  end
+  local function flow(id) local e = entry(id); return (e[8] or 0) * (resaleRef(e) or 0) end
+  local function byFlow(a, b) local x, y = flow(a), flow(b); if x ~= y then return x > y end return a < b end
+  table.sort(deals, byFlow)
+  table.sort(rest, byFlow)
+  for _, id in ipairs(deals) do add(id) end
+  for _, id in ipairs(rest) do add(id) end
+  return out
+end
+
+-- marchandise (objet empilable) : carnet complet, plan d'achat comme le panneau d'achat
+local function readCommodity(id)
+  local book = readBook(id)
+  if not book[1] then return { none = true } end
+  local plan = bestPlan(id, book)
+  return { kind = "c", book = book, price = book[1].price, qty = book[1].qty, plan = plan,
+           gain = plan and plan.gain or 0, opp = plan ~= nil }
+end
+
+-- autre objet (équipement…) : l'annonce la moins chère (prix à l'unité), revendue au prix habituel
+local function readItem(id, key)
+  local best
+  for i = 1, (AHC.GetNumItemSearchResults and AHC.GetNumItemSearchResults(key) or 0) do
+    local r = AHC.GetItemSearchResultInfo(key, i)
+    if r and r.buyoutAmount and r.auctionID and not r.containsOwnerItem then
+      local q = r.quantity or 1
+      if not best or r.buyoutAmount / q < best.price then
+        best = { price = floor(r.buyoutAmount / q), buyout = r.buyoutAmount, qty = q, auctionID = r.auctionID }
+      end
+    end
+  end
+  if not best then return { none = true } end
+  local e = entry(id)
+  local ref = resaleRef(e) or 0
+  best.kind, best.ref = "i", ref
+  best.gain = floor(best.qty * ref * AH_CUT - best.buyout)
+  best.opp = (liquid(e) and best.gain >= BUY_MIN_GAIN and best.gain >= best.buyout * BUY_MIN_ROI) and true or false
+  return best
+end
+
+local snipeRender -- défini plus bas
+
+local function snipeAlert(id, r)
+  local last = snipe.alerted[id]
+  if last and last <= r.price then return end -- déjà signalé à ce prix ou moins cher
+  snipe.alerted[id] = r.price
+  local s = initSaved()
+  if s.snipeMute then return end
+  if PlaySound and GetTime() - (snipe.soundAt or -99) > 5 then -- un son toutes les 5 s au plus
+    snipe.soundAt = GetTime()
+    pcall(PlaySound, SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959, "Master")
+  end
+  print(format("%s : occasion %s à %s, gain estimé %s%s|r", TITLE, coloredName(id), money(r.price), GREEN, money(r.gain)))
+end
+
+-- résultat d'une recherche : renvoie true si c'était une recherche du scan (le panneau d'achat l'ignore alors)
+local function snipeGot(id, key)
+  if not id or snipe.querying ~= id then return false end
+  snipe.querying = nil
+  local r = key and readItem(id, key) or readCommodity(id)
+  r.at = GetTime()
+  snipe.res[id] = r
+  if r.opp then snipeAlert(id, r) end
+  if snipeRender then snipeRender() end
+  if snipe.want == id then return false end -- tu viens de cliquer cet objet : le panneau d'achat le prend aussi
+  return true
+end
+
+local function snipeBusy() return buy.pending or buy.quote end
+
+local function snipeTick()
+  local now = GetTime()
+  if snipe.querying then
+    if now - snipe.sentAt < SNIPE_TIMEOUT then return end
+    snipe.res[snipe.querying] = nil -- pas de réponse : sans doute plus aucune annonce
+    snipe.querying = nil
+  end
+  if snipe.paused or snipeBusy() then return end
+  if snipe.idx >= #snipe.targets then
+    if snipe.cycleAt and now - snipe.cycleAt < SNIPE_PERIOD then return end
+    snipe.targets, snipe.idx, snipe.cycleAt, snipe.round = snipeTargets(), 0, now, (snipe.round or 0) + 1
+    if #snipe.targets == 0 then return end
+  end
+  if AHC.IsThrottledMessageSystemReady and not AHC.IsThrottledMessageSystemReady() then return end
+  snipe.idx = snipe.idx + 1
+  snipe.querying, snipe.sentAt = snipe.targets[snipe.idx], now
+  sendQuery(snipe.querying)
+end
+
+local function snipeStatus()
+  local ui = snipe.ui
+  if not ui then return end
+  local n, opp = 0, 0
+  for _, r in pairs(snipe.res) do if not r.none then n = n + 1; if r.opp then opp = opp + 1 end end end
+  local state
+  if snipe.paused then state = AMBER .. "En pause|r"
+  elseif snipeBusy() then state = AMBER .. "En pause pendant ton achat|r"
+  elseif snipe.idx < #snipe.targets then state = format("Tour %d · %d / %d objets", snipe.round or 1, snipe.idx, #snipe.targets)
+  elseif snipe.cycleAt then
+    state = format("Prochain tour dans %d s", math.max(0, math.ceil(SNIPE_PERIOD - (GetTime() - snipe.cycleAt))))
+  else state = GREY .. "Démarrage...|r" end
+  ui.state:SetText(state)
+  ui.count:SetText(format("%s%d occasion%s|r · %d objets suivis", opp > 0 and GREEN or GREY, opp, opp > 1 and "s" or "", n))
+  ui.pause:SetText(snipe.paused and "Reprendre" or "Pause")
+end
+
+local function snipeSorted()
+  local list = {}
+  for id, r in pairs(snipe.res) do
+    if not r.none then
+      local ref = resaleRef(entry(id))
+      r.pct = ref and ref > 0 and (r.price / ref - 1) * 100 or 0
+      list[#list + 1] = id
+    end
+  end
+  table.sort(list, function(a, b)
+    local x, y = snipe.res[a], snipe.res[b]
+    if x.opp ~= y.opp then return x.opp end
+    if x.opp and x.gain ~= y.gain then return x.gain > y.gain end
+    if x.pct ~= y.pct then return x.pct < y.pct end
+    return a < b
+  end)
+  return list
+end
+
+function snipeRender()
+  local ui = snipe.ui
+  if not ui then return end
+  local list = snipeSorted()
+  snipe.list = list
+  snipe.offset = math.max(0, math.min(snipe.offset, #list - SNIPE_ROWS))
+  for i = 1, SNIPE_ROWS do
+    local row, id = ui.rows[i], list[i + snipe.offset]
+    local r = id and snipe.res[id]
+    row.id = id
+    if r then
+      row.name:SetText(coloredName(id))
+      local pc = r.pct >= 0 and format("%s+%d %%|r", GREY, floor(r.pct + 0.5))
+                 or format("%s%d %%|r", r.pct <= -15 and GREEN or "|cffdddddd", floor(r.pct + 0.5))
+      row.right:SetText(money(r.price) .. "  " .. pc .. (r.opp and ("  " .. GREEN .. "+" .. money(r.gain) .. "|r") or ""))
+      row.bg:SetShown(r.opp)
+      row.sel:SetShown(snipe.sel == id)
+      row:Show()
+    else
+      row:Hide()
+    end
+  end
+  ui.empty:SetShown(#list == 0)
+  local s = snipe.sel and snipe.res[snipe.sel]
+  if s and s.kind == "i" then
+    ui.selText:SetText(format("%s : %s%s|r · revente ~%s · gain %s%s|r", coloredName(snipe.sel), AMBER, money(s.buyout),
+                              money(s.ref), s.gain >= 0 and GREEN or RED, money(math.abs(s.gain))))
+    ui.buyItem:SetEnabled(true)
+  else
+    ui.selText:SetText(GREY .. "Clic : acheter · Clic droit : fiche du terminal|r")
+    ui.buyItem:SetEnabled(false)
+  end
+  snipeStatus()
+end
+
+local function snipeTooltip(row)
+  local id = row.id
+  local r = id and snipe.res[id]
+  if not r then return end
+  local e = entry(id)
+  GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+  GameTooltip:AddLine(coloredName(id))
+  GameTooltip:AddDoubleLine("Prix live (le moins cher)", money(r.price) .. (r.kind == "c" and format("  x%d", r.qty) or ""), 1, 1, 1, 1, 1, 1)
+  GameTooltip:AddDoubleLine("Prix habituel (7 j)", e and e[6] and money(e[6]) or "?", 1, 1, 1, 1, 1, 1)
+  local sig = bandSigma(e)
+  if sig and e[12] then
+    GameTooltip:AddDoubleLine("Zone normale", money(floor(e[12] * (1 - 2 * sig))) .. " - " .. money(floor(e[12] * (1 + 2 * sig))), 1, 1, 1, 1, 1, 1)
+  end
+  if r.kind == "c" and r.plan then
+    local p = r.plan
+    GameTooltip:AddLine(format("%sAcheter %d jusqu'à %s : coût %s, gain %s (%+d %%)|r", GREEN, p.units, money(p.top),
+                               money(p.cost), money(p.gain), floor(p.roi * 100 + 0.5)), 1, 1, 1, true)
+  elseif r.kind == "i" and r.opp then
+    GameTooltip:AddLine(format("%sRevente ~%s : gain %s|r", GREEN, money(r.ref), money(r.gain)), 1, 1, 1, true)
+  end
+  GameTooltip:AddLine(format("%sVu il y a %d s|r", GREY, floor(GetTime() - r.at)), 1, 1, 1)
+  GameTooltip:Show()
+end
+
+local function snipeClick(row, btn)
+  local id = row.id
+  local r = id and snipe.res[id]
+  if not r then return end
+  if btn == "RightButton" then return openItem(id) end
+  snipe.sel = id
+  if r.kind == "c" then
+    -- marchandise : ouvre le panneau d'achat avec le carnet du scan, et redemande un carnet frais
+    if not buy.ui then createBuy() end
+    buy.id, buy.book, buy.pending, buy.quote = id, r.book, nil, nil
+    renderBuy()
+    setStatus(GREY .. "Mise à jour du carnet...|r")
+    buy.ui.frame:Show()
+    placeBuy()
+    snipe.want = id
+    sendQuery(id)
+  end
+  snipeRender()
+end
+
+local function snipeBuyItem()
+  local id = snipe.sel
+  local r = id and snipe.res[id]
+  if not (r and r.kind == "i" and r.auctionID) then return end
+  local cap = initSaved().buyCap or 500000
+  if r.buyout > cap then return snipe.ui.selText:SetText(RED .. "Au-dessus de ton plafond (" .. money(cap) .. ", /bz plafond <po>).|r") end
+  if r.buyout > GetMoney() then return snipe.ui.selText:SetText(RED .. "Pas assez d'or.|r") end
+  AHC.PlaceBid(r.auctionID, r.buyout)
+  print(format("%s : achat de %s pour %s envoyé.", TITLE, coloredName(id), money(r.buyout)))
+  snipe.res[id], snipe.sel = nil, nil
+  snipeRender()
+end
+
+local function createSnipe()
+  local f = CreateFrame("Frame", "BZTerminalSnipe", AuctionHouseFrame or UIParent,
+                        BackdropTemplateMixin and "BackdropTemplate" or nil)
+  f:SetSize(340, 82 + SNIPE_ROWS * SNIPE_RH + 40)
+  if AuctionHouseFrame then f:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 4, 0) else f:SetPoint("CENTER", 0, 0) end
+  if f.SetBackdrop then
+    f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                    edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+    f:SetBackdropColor(0.05, 0.05, 0.07, 0.95)
+  end
+  local ui = { frame = f, rows = {} }
+  local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  title:SetPoint("TOPLEFT", 10, -9)
+  title:SetText(TITLE .. " · snipe en direct")
+  local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+  close:SetPoint("TOPRIGHT", 0, 0)
+  close:SetScript("OnClick", function() f:Hide(); placeBuy() end)
+  ui.state = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  ui.state:SetPoint("TOPLEFT", 10, -30)
+  ui.count = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  ui.count:SetPoint("TOPLEFT", 10, -46)
+  ui.pause = button(f, "Pause", 80, 20, function()
+    snipe.paused = not snipe.paused or nil
+    snipeStatus()
+  end)
+  ui.pause:SetPoint("TOPRIGHT", -10, -28)
+  ui.now = button(f, "Relancer", 80, 20, function()
+    snipe.paused, snipe.cycleAt, snipe.idx = nil, nil, #snipe.targets -- nouveau tour tout de suite
+    snipeStatus()
+  end)
+  ui.now:SetPoint("TOPRIGHT", ui.pause, "TOPLEFT", -4, 0)
+  local head = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  head:SetPoint("TOPLEFT", 10, -66)
+  head:SetText("Objet")
+  local head2 = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  head2:SetPoint("TOPRIGHT", -12, -66)
+  head2:SetText("Prix live · vs habituel · gain")
+  for i = 1, SNIPE_ROWS do
+    local row = CreateFrame("Button", nil, f)
+    row:SetSize(320, SNIPE_RH)
+    row:SetPoint("TOPLEFT", 8, -80 - (i - 1) * SNIPE_RH)
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    row.bg = row:CreateTexture(nil, "BACKGROUND")
+    row.bg:SetAllPoints()
+    row.bg:SetColorTexture(0.24, 0.86, 0.52, 0.14)
+    row.sel = row:CreateTexture(nil, "BORDER")
+    row.sel:SetAllPoints()
+    row.sel:SetColorTexture(1, 0.63, 0.16, 0.18)
+    row.sel:Hide()
+    local hl = row:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetAllPoints()
+    hl:SetColorTexture(1, 1, 1, 0.08)
+    row.name = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.name:SetPoint("LEFT", 4, 0)
+    row.name:SetWidth(130)
+    row.name:SetJustifyH("LEFT")
+    row.name:SetWordWrap(false)
+    row.right = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.right:SetPoint("RIGHT", -4, 0)
+    row.right:SetJustifyH("RIGHT")
+    row:SetScript("OnClick", snipeClick)
+    row:SetScript("OnEnter", snipeTooltip)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    row:Hide()
+    ui.rows[i] = row
+  end
+  f:EnableMouseWheel(true)
+  f:SetScript("OnMouseWheel", function(_, delta)
+    snipe.offset = snipe.offset - delta * 3
+    snipeRender()
+  end)
+  ui.empty = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  ui.empty:SetPoint("TOPLEFT", 14, -86)
+  ui.empty:SetText("Premiers résultats dans quelques secondes...")
+  ui.selText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  ui.selText:SetPoint("BOTTOMLEFT", 10, 12)
+  ui.selText:SetPoint("RIGHT", -96, 0)
+  ui.selText:SetJustifyH("LEFT")
+  ui.buyItem = button(f, "Acheter", 80, 22, snipeBuyItem)
+  ui.buyItem:SetPoint("BOTTOMRIGHT", -10, 8)
+  local acc = 0
+  f:SetScript("OnUpdate", function(_, dt)
+    acc = acc + dt
+    if acc < 0.1 then return end
+    acc = 0
+    snipeTick()
+    snipeStatus()
+  end)
+  f:Hide()
+  f.ui = ui
+  snipe.ui = ui
+end
+
+local function snipeOpen()
+  if initSaved().snipeOff or not getHouse() or not (AHC and AHC.SendSearchQuery) then return end
+  if not snipe.ui then createSnipe() end
+  snipe.res, snipe.targets, snipe.idx, snipe.cycleAt, snipe.round = {}, {}, 0, nil, 0
+  snipe.querying, snipe.sel, snipe.want, snipe.offset = nil, nil, nil, 0
+  snipe.ui.frame:Show()
+  placeBuy()
+  snipeRender()
 end
 
 local buyEv = CreateFrame("Frame")
 if AHC and AHC.StartCommoditiesPurchase then
   for _, e in ipairs({ "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE",
-                       "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_CLOSED" }) do
+                       "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_CLOSED",
+                       "AUCTION_HOUSE_SHOW", "ITEM_SEARCH_RESULTS_UPDATED" }) do
     pcall(buyEv.RegisterEvent, buyEv, e)
   end
 end
 buyEv:SetScript("OnEvent", function(_, event, a, b)
-  if event == "AUCTION_HOUSE_CLOSED" then
+  if event == "AUCTION_HOUSE_SHOW" then
+    snipeOpen()
+  elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
+    if type(a) == "table" then snipeGot(a.itemID, a) end
+  elseif event == "AUCTION_HOUSE_CLOSED" then
     if buy.ui then buy.ui.frame:Hide() end
-    buy.pending, buy.quote = nil, nil
+    if snipe.ui then snipe.ui.frame:Hide() end
+    buy.pending, buy.quote, snipe.querying = nil, nil, nil
   elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+    if snipeGot(a) then return end -- recherche du scan : ne change pas le panneau d'achat
+    if snipe.want == a then snipe.want = nil end
     if initSaved().buyOff or not getHouse() then return end
     if not buy.ui then createBuy() end
     if a ~= buy.id then setStatus("") end
@@ -2122,6 +2498,7 @@ buyEv:SetScript("OnEvent", function(_, event, a, b)
     buy.book = readBook(a)
     if not buy.pending then renderBuy() end
     buy.ui.frame:Show()
+    placeBuy()
   elseif event == "COMMODITY_PRICE_UPDATED" then
     local p = buy.pending
     if not (p and buy.ui) then return end -- achat lancé par l'HV elle-même : pas le nôtre
@@ -2206,6 +2583,7 @@ end
 -- /bz <lien d'objet>  fiche de l'objet
 -- /bz affaires | favoris | statut | farm
 -- /bz plafond <po>    dépense max par achat de stock ; /bz achat : active/désactive le panneau
+-- /bz snipe           active/désactive le snipe en direct ; /bz snipe <n> : objets par tour ; /bz snipe son
 SLASH_BZTERMINAL1 = "/bz"
 SlashCmdList.BZTERMINAL = function(msg)
   msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -2245,6 +2623,25 @@ SlashCmdList.BZTERMINAL = function(msg)
     s.buyOff = not s.buyOff or nil
     if s.buyOff and BZTerminalBuy then BZTerminalBuy:Hide() end
     print(TITLE .. " : panneau d'achat de stock " .. (s.buyOff and "désactivé" or "activé") .. " (/bz achat pour changer)")
+  elseif cmd:find("^snipe") then
+    local s = initSaved()
+    local n = tonumber(cmd:match("(%d+)"))
+    if n then
+      s.snipeMax = math.max(5, n)
+      print(format("%s : le snipe surveille %d objets par tour", TITLE, s.snipeMax))
+    elseif cmd:find("son") then
+      s.snipeMute = not s.snipeMute or nil
+      print(TITLE .. " : son des occasions " .. (s.snipeMute and "coupé" or "activé"))
+    else
+      s.snipeOff = not s.snipeOff or nil
+      if s.snipeOff then
+        if BZTerminalSnipe then BZTerminalSnipe:Hide() end
+      elseif AuctionHouseFrame and AuctionHouseFrame:IsShown() then
+        snipeOpen()
+      end
+      print(TITLE .. " : snipe en direct " .. (s.snipeOff and "désactivé" or "activé") .. " (/bz snipe pour changer)")
+    end
+    placeBuy()
   elseif cmd == "statut" or cmd == "status" then
     status()
   else
