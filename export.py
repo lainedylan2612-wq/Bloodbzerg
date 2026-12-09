@@ -93,8 +93,13 @@ def lua_str(s):
     return '"' + str(s or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
 
 
-ADDON_HISTORY_DAYS = 30
-ADDON_FINE_DAYS = 7      # 7 derniers jours : un point toutes les 6 h ; avant : un point par jour
+ADDON_HISTORY_DAYS = 730
+# finesse de la courbe selon l'âge du point : plus on remonte, plus les points sont espacés
+ADDON_STEPS = ((7, 6 * 3600),        # 7 derniers jours : un point toutes les 6 h
+               (30, 86400),          # jusqu'à 30 jours : un point par jour
+               (90, 3 * 86400),      # jusqu'à 90 jours : un point tous les 3 jours
+               (365, 7 * 86400),     # jusqu'à 1 an : un point par semaine
+               (None, 14 * 86400))   # au-delà : un point toutes les 2 semaines
 
 
 def b36(n):
@@ -122,29 +127,28 @@ def typical_min(con, ah, now, days=7):
 
 
 def addon_history(con, ah, now):
-    """Historique compact par objet : "age:min:med;age:min:med;..." en base 36, du plus ancien au plus récent.
-    age = heures avant `now` ; `:med` est omis quand médiane == min."""
-    pts = defaultdict(dict)  # item -> bucket -> [ts_max, min, [medianes]]
-    fine_since = now - ADDON_FINE_DAYS * 86400
-    for iid, ts, mn, med in con.execute(
-            """SELECT item_id, ts, min_unit, median_unit FROM item_stats
+    """Historique compact par objet : "age:min;age:min;..." en base 36, du plus ancien au plus récent.
+    age = heures avant `now` ; créneaux de plus en plus larges avec l'âge (voir ADDON_STEPS)."""
+    pts = defaultdict(dict)  # item -> créneau -> [ts_max, [prix min]]
+    for iid, ts, mn in con.execute(
+            """SELECT item_id, ts, min_unit FROM item_stats
                WHERE ah_key=? AND ts>=? AND min_unit>0 ORDER BY ts""", (ah, now - ADDON_HISTORY_DAYS * 86400)):
-        step = 21600 if ts >= fine_since else 86400
-        p = pts[iid].setdefault((step, ts // step), [ts, mn, []])
-        p[0], p[1] = ts, min(p[1], mn)
-        if med:
-            p[2].append(med)
+        age = now - ts
+        step = next(s for d, s in ADDON_STEPS if d is None or age < d * 86400)
+        p = pts[iid].setdefault((step, ts // step), [ts, []])
+        p[0] = ts
+        p[1].append(mn)
     hist = {}
     for iid, buckets in pts.items():
         if len(buckets) < 2:
             continue
         out = []
-        for ts, mn, meds in sorted(buckets.values()):
-            med = round(sum(meds) / len(meds)) if meds else mn
-            out.append(f"{b36(round((now - ts) / 3600))}:{b36(mn)}" + (f":{b36(med)}" if med != mn else ""))
+        for (step, _), (ts, mins) in sorted(buckets.items(), key=lambda kv: kv[1][0]):
+            # créneaux courts : le plus bas ; créneaux longs : la médiane (niveau typique, pas un creux isolé)
+            mn = min(mins) if step <= 86400 else sorted(mins)[len(mins) // 2]
+            out.append(f"{b36(round((now - ts) / 3600))}:{b36(mn)}")
         hist[iid] = ";".join(out)
     return hist
-
 
 LIQ_DAYS = 7
 SALES_FIX_TS = 1796570000  # 06/12/2026 : l'estimation des ventes ignore désormais les re-mises en vente

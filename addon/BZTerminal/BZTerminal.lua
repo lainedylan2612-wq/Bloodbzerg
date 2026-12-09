@@ -287,8 +287,8 @@ local function dayLabel(t, withHour)
   return format("%s %02d/%02d", DOW_SHORT[d.wday], d.day, d.month) .. (withHour and format(" %dh", d.hour) or "")
 end
 
-local function pointText(p, now)
-  local s = now and "Maintenant" or dayLabel(p.t, true)
+local function pointText(p, now, hourly)
+  local s = now and "Maintenant" or dayLabel(p.t, hourly)
   if p.bu and p.bd then
     local tag = p.min < p.bd and (GREEN .. "  sous la zone|r") or p.min > p.bu and (RED .. "  au-dessus|r") or ""
     s = s .. tag
@@ -343,7 +343,7 @@ local function createChart(parent, w, h)
 
   local legend = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   legend:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 5)
-  legend:SetText(AMBER .. "—|r prix min      |TInterface\\Buttons\\WHITE8X8:9:9:0:0:8:8:0:8:0:8:110:110:110|t zone normale")
+  ch.legend = legend
   ch.axis[#ch.axis + 1] = legend
   ch.info = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ch.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
@@ -388,7 +388,7 @@ local function createChart(parent, w, h)
     ch.dot:ClearAllPoints()
     ch.dot:SetPoint("CENTER", c, "BOTTOMLEFT", ch.sx(p.t), ch.sy(p.min))
     ch.dot:Show()
-    ch.info:SetText(pointText(p, now))
+    ch.info:SetText(pointText(p, now, ch.hourly))
     hideBand()
     local clamp = function(v) return math.max(0, math.min(h, v)) end
     -- étiquettes de l'axe : prix de la courbe (orange) + bornes de la zone (blanc)
@@ -474,46 +474,75 @@ local function addBands(view, sigma)
   end
 end
 
--- repères de jours : un trait par minuit, une étiquette par jour (7 j) ou par lundi (30 j)
-local function drawDays(ch, t0, t1, days)
+-- repères de temps, selon la durée affichée :
+--   ≤ 10 j : un trait par minuit, le jour écrit au milieu (« Lun 7 »)
+--   ≤ 45 j : un trait par minuit (plus marqué le lundi), les lundis écrits (« Lun 07/12 »)
+--   ≤ 200 j : un trait par lundi (plus marqué le 1er du mois), les mois écrits (« 1 janv. »)
+--   au-delà : un trait par mois, un mois écrit sur deux ou trois (l'année en janvier)
+local MONTHS = { "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc." }
+
+local function drawDays(ch, t0, t1)
+  local span = (t1 - t0) / 86400
   local d = date("*t", t0)
-  local m = time({ year = d.year, month = d.month, day = d.day + 1, hour = 0 })
-  local n, nl = 0, 0
-  while m < t1 and n < 40 do
-    local x = ch.sx(m)
-    n = n + 1
-    local g = pooled(ch, "vgrid", n, function()
-      local tex = ch.frame:CreateTexture(nil, "BORDER")
-      tex:SetWidth(1)
-      return tex
+  local day = { year = d.year, month = d.month, day = d.day + 1, hour = 0 }
+  local n, nl, guard = 0, 0, 0
+  local function label(at, text)
+    nl = nl + 1
+    local l = pooled(ch, "vlabels", nl, function()
+      return ch.wrap:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     end)
-    local monday = date("*t", m).wday == 2
-    g:SetColorTexture(1, 1, 1, (days > 7 and not monday) and 0.03 or 0.08)
-    g:ClearAllPoints()
-    g:SetPoint("BOTTOMLEFT", ch.frame, "BOTTOMLEFT", x, 0)
-    g:SetHeight(ch.h)
-    local labelAt = days <= 7 and m + 43200 or (monday and m or nil) -- 7 j : au milieu du jour
-    if labelAt and labelAt < t1 then
-      nl = nl + 1
-      local l = pooled(ch, "vlabels", nl, function()
-        return ch.wrap:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    l:SetText(text)
+    l:ClearAllPoints()
+    l:SetPoint("TOP", ch.frame, "BOTTOMLEFT", ch.sx(at), -4)
+  end
+  while guard < 800 do
+    guard = guard + 1
+    local m = time(day)
+    if m >= t1 then break end
+    local dd = date("*t", m)
+    local monday, first = dd.wday == 2, dd.day == 1
+    local alpha
+    if span <= 10 then alpha = 0.08
+    elseif span <= 45 then alpha = monday and 0.09 or 0.03
+    elseif span <= 200 then alpha = first and 0.10 or (monday and 0.03 or nil)
+    else alpha = first and 0.07 or nil end
+    if alpha then
+      n = n + 1
+      local g = pooled(ch, "vgrid", n, function()
+        local tex = ch.frame:CreateTexture(nil, "BORDER")
+        tex:SetWidth(1)
+        return tex
       end)
-      local dd = date("*t", labelAt)
-      l:SetText(days <= 7 and format("%s %d", DOW_SHORT[dd.wday], dd.day) or format("Lun %02d/%02d", dd.day, dd.month))
-      l:ClearAllPoints()
-      l:SetPoint("TOP", ch.frame, "BOTTOMLEFT", ch.sx(labelAt), -4)
+      g:SetColorTexture(1, 1, 1, alpha)
+      g:ClearAllPoints()
+      g:SetPoint("BOTTOMLEFT", ch.frame, "BOTTOMLEFT", ch.sx(m), 0)
+      g:SetHeight(ch.h)
     end
-    m = time({ year = date("*t", m).year, month = date("*t", m).month, day = date("*t", m).day + 1, hour = 0 })
+    if span <= 10 then
+      if m + 43200 < t1 then
+        local md = date("*t", m + 43200)
+        label(m + 43200, format("%s %d", DOW_SHORT[md.wday], md.day))
+      end
+    elseif span <= 45 then
+      if monday then label(m, format("Lun %02d/%02d", dd.day, dd.month)) end
+    elseif first and (span <= 200 or (span <= 400 and dd.month % 2 == 1) or (span > 400 and dd.month % 3 == 1)) then
+      -- ≤ 200 j : chaque mois ; ≤ 400 j : un mois sur deux ; au-delà : un sur trois (janvier toujours)
+      label(m, (span <= 200 and "1 " or "") .. MONTHS[dd.month] .. ((dd.month == 1 and span > 200) and (" " .. dd.year) or ""))
+    end
+    day.day = day.day + 1
+    local nd = date("*t", time(day)) -- normalise (fin de mois)
+    day = { year = nd.year, month = nd.month, day = nd.day, hour = 0 }
   end
 end
 
 -- dessine les `days` derniers jours ; renvoie la variation du prix min sur la période
 local function renderChart(ch, pts, days, sigma)
+  -- days = 0 : tout l'historique
   hidePool(ch, "lines"); hidePool(ch, "fills"); hidePool(ch, "vgrid"); hidePool(ch, "vlabels")
   ch.cursor:Hide()
   ch.dot:Hide()
   ch.hideBand()
-  local view, tmin = {}, house.ts - days * 86400
+  local view, tmin = {}, days > 0 and house.ts - days * 86400 or -math.huge
   for _, p in ipairs(pts or {}) do
     if p.t >= tmin then view[#view + 1] = p end
   end
@@ -529,6 +558,11 @@ local function renderChart(ch, pts, days, sigma)
   end
   ch.empty:Hide()
 
+  -- zone normale : notion court terme (48 h), seulement sur les vues ≤ 31 jours
+  local span = (view[#view].t - view[1].t) / 86400
+  ch.hourly = span <= 10
+  if span > 31 then sigma = nil end
+  ch.legend:SetText(AMBER .. "—|r prix min" .. (sigma and "      |TInterface\\Buttons\\WHITE8X8:9:9:0:0:8:8:0:8:0:8:110:110:110|t zone normale" or ""))
   if sigma then addBands(view, sigma) else
     for _, p in ipairs(view) do p.bu, p.bd = nil, nil end
   end
@@ -546,7 +580,7 @@ local function renderChart(ch, pts, days, sigma)
   for i, label in ipairs(ch.ylabels) do
     label:SetText(money(floor(lo + (hi - lo) * (i - 1) / 2 + 0.5)))
   end
-  drawDays(ch, t0, t1, days)
+  drawDays(ch, t0, t1)
 
   -- zone normale : remplissage gris entre les bandes
   if sigma then
@@ -928,6 +962,15 @@ function refreshList(keepOffset)
   updateRows()
 end
 
+-- périodes de la courbe (days = 0 : tout l'historique)
+local PERIODS = {
+  { days = 7, label = "7 j", w = 46 },
+  { days = 30, label = "30 j", w = 46 },
+  { days = 90, label = "90 j", w = 46 },
+  { days = 365, label = "1 an", w = 46 },
+  { days = 0, label = "Tout", w = 46 },
+}
+
 local function setTab(tab)
   main.tab = tab
   for k, b in pairs(main.tabs) do b:SetEnabled(k ~= tab) end
@@ -1007,18 +1050,41 @@ function selectItem(id, keepRecent)
   d.sub:SetText(table.concat(chips, GREY .. "   |   |r"))
   d.tips = tips
 
-  -- période : celle choisie, sauf si elle n'a pas assez de points
-  local days = saved.days
-  if days == 7 and pts then
-    local n = 0
-    for _, p in ipairs(pts) do
-      if p.t >= house.ts - 7 * 86400 then n = n + 1 end
+  -- périodes : on ne propose que celles qui montrent plus que la précédente
+  local oldest = pts and pts[1] and (house.ts - pts[1].t) / 86400 or 0
+  local avail, prev = {}, nil
+  for i, pd in ipairs(PERIODS) do
+    local ok = i <= 2 or oldest > PERIODS[i - 1].days * 1.1
+    avail[i] = ok
+    d.periodBtn[i]:SetShown(ok)
+    if ok then
+      d.periodBtn[i]:ClearAllPoints()
+      if prev then d.periodBtn[i]:SetPoint("LEFT", prev, "RIGHT", 4, 0) else d.periodBtn[i]:SetPoint("TOPLEFT", 0, -112) end
+      prev = d.periodBtn[i]
     end
-    if n < 2 then days = 30 end
   end
+  d.bWhen:ClearAllPoints()
+  d.bWhen:SetPoint("LEFT", prev, "RIGHT", 12, 0)
+  -- période choisie ; si elle n'est pas disponible ou n'a pas assez de points, la plus proche qui convient
+  local days = saved.days
+  local sel
+  for i, pd in ipairs(PERIODS) do
+    if pd.days == days then sel = i end
+  end
+  sel = sel or 1
+  while sel > 1 and not avail[sel] do sel = sel - 1 end
+  local function count(dd)
+    local n = 0
+    for _, p in ipairs(pts or {}) do
+      if dd == 0 or p.t >= house.ts - dd * 86400 then n = n + 1 end
+    end
+    return n
+  end
+  while sel < #PERIODS and avail[sel + 1] and count(PERIODS[sel].days) < 2 do sel = sel + 1 end
+  if sel == 1 and count(7) < 2 then sel = 2 end
+  days = PERIODS[sel].days
   local when = saved.view == "when"
-  d.b7:SetEnabled(when or days ~= 7)
-  d.b30:SetEnabled(when or days ~= 30)
+  for i, b in ipairs(d.periodBtn) do b:SetEnabled(when or i ~= sel) end
   d.bWhen:SetEnabled(not when)
   d.chart.wrap:SetShown(not when)
   if not when then renderChart(d.chart, pts, days, e and e[11] and math.max(e[11], 30) / 1000) end -- zone d'au moins ±6 %
@@ -1390,15 +1456,18 @@ local function createMain()
   lqHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   -- onglets du graphique (l'onglet actif est grisé)
-  d.b7 = button(B, "7 jours", 70, 20, function() setDays(7) end)
-  d.b7:SetPoint("TOPLEFT", 0, -112)
-  d.b30 = button(B, "30 jours", 70, 20, function() setDays(30) end)
-  d.b30:SetPoint("LEFT", d.b7, "RIGHT", 4, 0)
+  d.periodBtn = {}
+  for i, pd in ipairs(PERIODS) do
+    local b = button(B, pd.label, pd.w, 20, function() setDays(pd.days) end)
+    b:SetPoint("TOPLEFT", (i - 1) * 50, -112)
+    d.periodBtn[i] = b
+  end
+  d.b7, d.b30 = d.periodBtn[1], d.periodBtn[2]
   d.bWhen = button(B, "Quand vendre", 100, 20, function()
     saved.view = "when"
     if f.current then selectItem(f.current, true) end
   end)
-  d.bWhen:SetPoint("LEFT", d.b30, "RIGHT", 4, 0)
+  d.bWhen:SetPoint("LEFT", d.periodBtn[2], "RIGHT", 12, 0)
 
   local CL = 64                          -- marge gauche pour les prix de l'axe
   d.chart = createChart(B, RW - CL, H - 50 - 156 - 20)
