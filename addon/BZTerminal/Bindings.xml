@@ -2,7 +2,7 @@
   <Binding name="BZTERMINAL_TOGGLE" header="BZTERMINAL">
     BZT_Toggle()
   </Binding>
-  <Binding name="BZTERMINAL_FARM" header="BZTERMINAL">
+  <Binding name="BZTERMINAL_FARM">
     BZT_FarmToggle()
   </Binding>
 </Bindings>
