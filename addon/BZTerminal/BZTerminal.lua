@@ -34,6 +34,15 @@ local function money(c)
   return cu .. COPPER
 end
 
+-- prix complet (po, pa, pc), pour comparer des annonces très proches
+local function moneyFull(c)
+  c = floor((c or 0) + 0.5)
+  local g, s, cu = floor(c / 10000), floor(c % 10000 / 100), c % 100
+  if g > 0 then return format("%d%s %02d%s %02d%s", g, GOLD, s, SILVER, cu, COPPER) end
+  if s > 0 then return format("%d%s %02d%s", s, SILVER, cu, COPPER) end
+  return cu .. COPPER
+end
+
 local function ageText(ts)
   local m = floor((time() - ts) / 60)
   if m < 0 then m = 0 end
@@ -1970,6 +1979,7 @@ local function renderBuy()
   if not (ui and id) then return end
   buy.item = nil
   ui.ql:Show(); ui.qty:Show(); ui.confirm:Show()
+  ui.head:SetText("Annonces en vente (prix · quantité · cumul)")
   ui.prepare:SetText("1. Préparer")
   ui.name:SetText(coloredName(id))
   local book = buy.book
@@ -2064,6 +2074,7 @@ local function createBuy()
   local head = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   head:SetPoint("TOPLEFT", 10, -50)
   head:SetText("Annonces en vente (prix · quantité · cumul)")
+  ui.head = head
   for i = 1, BUY_ROWS do
     local r = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     r:SetPoint("TOPLEFT", 14, -52 - i * 14)
@@ -2195,8 +2206,8 @@ local function readItem(id, key)
   for i = 1, (AHC.GetNumItemSearchResults and AHC.GetNumItemSearchResults(key) or 0) do
     local r = AHC.GetItemSearchResultInfo(key, i)
     if r and r.buyoutAmount and r.auctionID and not r.containsOwnerItem then
-      local q = r.quantity or 1
-      all[#all + 1] = { price = floor(r.buyoutAmount / q), buyout = r.buyoutAmount, qty = q, auctionID = r.auctionID }
+      -- le prix d'achat immédiat est déjà le prix d'un objet (comme la colonne « Buyout Price » de l'HV)
+      all[#all + 1] = { price = r.buyoutAmount, buyout = r.buyoutAmount, qty = r.quantity or 1, auctionID = r.auctionID }
     end
   end
   table.sort(all, function(a, b) return a.price < b.price end)
@@ -2206,7 +2217,7 @@ local function readItem(id, key)
   local e = entry(id)
   local ref = resaleRef(e) or 0
   best.kind, best.ref = "i", ref
-  best.gain = floor(best.qty * ref * AH_CUT - best.buyout)
+  best.gain = floor(ref * AH_CUT - best.buyout) -- gain par objet revendu, commission déduite
   best.opp = (liquid(e) and best.gain >= BUY_MIN_GAIN and best.gain >= best.buyout * BUY_MIN_ROI) and true or false
   return best
 end
@@ -2423,6 +2434,7 @@ function buy.renderItem()
   local r = id and snipe.res[id]
   if not (ui and r) then return end
   ui.ql:Hide(); ui.qty:Hide(); ui.confirm:Hide()
+  ui.head:SetText("Annonces les moins chères (prix d'un objet · quantité)")
   resetQuote()
   ui.name:SetText(coloredName(id))
   ui.prepare:SetText("Acheter")
@@ -2437,16 +2449,16 @@ function buy.renderItem()
   for i = 1, BUY_ROWS do
     local t, row = list[i], ui.rows[i]
     if t then
-      row:SetText(format("%s%s|r%s", i == 1 and r.opp and GREEN or "|cffdddddd", money(t.buyout),
-                         t.qty > 1 and format("  x%d", t.qty) or ""))
+      row:SetText(format("%s%s|r%s", i == 1 and r.opp and GREEN or "|cffdddddd", moneyFull(t.buyout),
+                         t.qty > 1 and format("  %sx%d|r", GREY, t.qty) or ""))
       row:Show()
     else row:Hide() end
   end
   ui.more:SetText(#list > BUY_ROWS and format("%s+ %d autres annonces|r", GREY, #list - BUY_ROWS) or "")
   local e = entry(id)
-  ui.plan:SetText(format("Annonce la moins chère : %s%s|r\nRevente ~%s (prix habituel)\nGain estimé %s%s|r%s",
-    AMBER, money(r.buyout), money(r.ref), r.gain >= 0 and GREEN or RED, money(math.abs(r.gain)),
-    r.gain < 0 and " de perte" or (e and e[8] and " · " .. daysText(1, e[8] / 10) or "")))
+  ui.plan:SetText(format("Tu achètes à : %s%s|r\nTu revends à : ~%s %s(prix habituel)|r\n%s : %s%s|r %s(après les 5 %% de l'HV)|r%s",
+    AMBER, moneyFull(r.buyout), money(r.ref), GREY, r.gain >= 0 and "Gain" or "Perte", r.gain >= 0 and GREEN or RED,
+    money(math.abs(r.gain)), GREY, e and e[8] and "\nSe vend : " .. daysText(1, e[8] / 10) or ""))
   ui.prepare:SetText("Acheter")
   ui.prepare:SetEnabled(r.opp)
   if r.opp then setStatus(GREY .. format("Vu il y a %d s.|r", floor(GetTime() - r.at))) end
