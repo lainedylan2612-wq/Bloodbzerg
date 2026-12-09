@@ -1968,6 +1968,9 @@ end
 local function renderBuy()
   local ui, id = buy.ui, buy.id
   if not (ui and id) then return end
+  buy.item = nil
+  ui.ql:Show(); ui.qty:Show(); ui.confirm:Show()
+  ui.prepare:SetText("1. Préparer")
   ui.name:SetText(coloredName(id))
   local book = buy.book
   local plan, why = bestPlan(id, book)
@@ -2076,6 +2079,7 @@ local function createBuy()
   ui.plan:SetSpacing(3)
 
   local ql = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  ui.ql = ql
   ql:SetPoint("TOPLEFT", 10, -256)
   ql:SetText("Quantité")
   ui.qty = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
@@ -2094,7 +2098,7 @@ local function createBuy()
   end)
   ui.qty:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
 
-  ui.prepare = button(f, "1. Préparer", 120, 22, prepare)
+  ui.prepare = button(f, "1. Préparer", 120, 22, function() if buy.item then buy.buyItem() else prepare() end end)
   ui.prepare:SetPoint("TOPLEFT", 10, -280)
   ui.confirm = button(f, "2. Confirmer", 120, 22, confirm)
   ui.confirm:SetPoint("LEFT", ui.prepare, "RIGHT", 8, 0)
@@ -2170,17 +2174,18 @@ end
 
 -- autre objet (équipement…) : l'annonce la moins chère (prix à l'unité), revendue au prix habituel
 local function readItem(id, key)
-  local best
+  local all = {}
   for i = 1, (AHC.GetNumItemSearchResults and AHC.GetNumItemSearchResults(key) or 0) do
     local r = AHC.GetItemSearchResultInfo(key, i)
     if r and r.buyoutAmount and r.auctionID and not r.containsOwnerItem then
       local q = r.quantity or 1
-      if not best or r.buyoutAmount / q < best.price then
-        best = { price = floor(r.buyoutAmount / q), buyout = r.buyoutAmount, qty = q, auctionID = r.auctionID }
-      end
+      all[#all + 1] = { price = floor(r.buyoutAmount / q), buyout = r.buyoutAmount, qty = q, auctionID = r.auctionID }
     end
   end
+  table.sort(all, function(a, b) return a.price < b.price end)
+  local best = all[1]
   if not best then return { none = true } end
+  best = { price = best.price, buyout = best.buyout, qty = best.qty, auctionID = best.auctionID, list = all }
   local e = entry(id)
   local ref = resaleRef(e) or 0
   best.kind, best.ref = "i", ref
@@ -2217,6 +2222,7 @@ local function snipeGot(id, key)
   snipe.res[id] = r
   if r.opp then snipeAlert(id, r) end
   if snipeRender then snipeRender() end
+  if buy.item == id and buy.renderItem then buy.renderItem() end
   if snipe.want == id then return false end -- tu viens de cliquer cet objet : le panneau d'achat le prend aussi
   return mine
 end
@@ -2315,15 +2321,6 @@ function snipeRender()
     end
   end
   ui.empty:SetShown(#sorted == 0)
-  local s = snipe.sel and snipe.res[snipe.sel]
-  if s and s.kind == "i" then
-    ui.selText:SetText(format("%s : %s%s|r · revente ~%s · gain %s%s|r", coloredName(snipe.sel), AMBER, money(s.buyout),
-                              money(s.ref), s.gain >= 0 and GREEN or RED, money(math.abs(s.gain))))
-    ui.buyItem:SetEnabled(true)
-  else
-    ui.selText:SetText(GREY .. "Clic : afficher dans l'HV et acheter · Clic droit : fiche|r")
-    ui.buyItem:SetEnabled(false)
-  end
   snipeStatus()
 end
 
@@ -2380,6 +2377,12 @@ local function snipeClick(row, btn)
   snipe.sel = id
   showInAH(id, r)
   if r.kind ~= "c" then
+    if not buy.ui then createBuy() end
+    buy.item, buy.id, buy.pending, buy.quote = id, nil, nil, nil
+    buy.renderItem()
+    setStatus(GREY .. "Vérification du prix...|r")
+    buy.ui.frame:Show()
+    placeBuy()
     snipe.want = id
     sendQuery(id) -- vérifie tout de suite le prix (l'annonce a peut-être déjà été achetée)
   else
@@ -2396,24 +2399,51 @@ local function snipeClick(row, btn)
   snipeRender()
 end
 
-local function snipeBuyItem()
-  local id = snipe.sel
+-- objet non empilable affiché dans le panneau d'achat : annonces les moins chères et bouton « Acheter »
+function buy.renderItem()
+  local ui, id = buy.ui, buy.item
+  local r = id and snipe.res[id]
+  if not (ui and r) then return end
+  ui.ql:Hide(); ui.qty:Hide(); ui.confirm:Hide()
+  resetQuote()
+  ui.name:SetText(coloredName(id))
+  local list = r.list or {}
+  for i = 1, BUY_ROWS do
+    local t, row = list[i], ui.rows[i]
+    if t then
+      row:SetText(format("%s%s|r%s", i == 1 and r.opp and GREEN or "|cffdddddd", money(t.buyout),
+                         t.qty > 1 and format("  x%d", t.qty) or ""))
+      row:Show()
+    else row:Hide() end
+  end
+  ui.more:SetText(#list > BUY_ROWS and format("%s+ %d autres annonces|r", GREY, #list - BUY_ROWS) or "")
+  local e = entry(id)
+  ui.plan:SetText(format("Annonce la moins chère : %s%s|r\nRevente ~%s (prix habituel)\nGain estimé %s%s|r%s",
+    AMBER, money(r.buyout), money(r.ref), r.gain >= 0 and GREEN or RED, money(math.abs(r.gain)),
+    r.gain < 0 and " de perte" or (e and e[8] and " · " .. daysText(1, e[8] / 10) or "")))
+  ui.prepare:SetText("Acheter")
+  ui.prepare:SetEnabled(r.opp)
+  if r.opp then setStatus(GREY .. format("Vu il y a %d s.|r", floor(GetTime() - r.at))) end
+end
+
+function buy.buyItem()
+  local id = buy.item
   local r = id and snipe.res[id]
   if not (r and r.kind == "i" and r.auctionID) then return end
   local cap = initSaved().buyCap or 500000
-  if r.buyout > cap then return snipe.ui.selText:SetText(RED .. "Au-dessus de ton plafond (" .. money(cap) .. ", /bz plafond <po>).|r") end
-  if r.buyout > GetMoney() then return snipe.ui.selText:SetText(RED .. "Pas assez d'or.|r") end
+  if r.buyout > cap then return setStatus(RED .. "Au-dessus de ton plafond (" .. money(cap) .. ", /bz plafond <po>).|r") end
+  if r.buyout > GetMoney() then return setStatus(RED .. "Pas assez d'or.|r") end
   if GetTime() - r.at > 10 then -- prix trop ancien : on revérifie avant d'acheter
     snipe.want = id
     sendQuery(id)
-    return snipe.ui.selText:SetText(AMBER .. "Vérification du prix... reclique « Acheter » dans un instant.|r")
+    return setStatus(AMBER .. "Vérification du prix... reclique « Acheter » dans un instant.|r")
   end
-  if not r.opp then
-    return snipe.ui.selText:SetText(RED .. "Ce n'est plus une occasion à ce prix (" .. money(r.buyout) .. ").|r")
-  end
+  if not r.opp then return setStatus(RED .. "Ce n'est plus une occasion à ce prix.|r") end
   AHC.PlaceBid(r.auctionID, r.buyout)
   print(format("%s : achat de %s pour %s envoyé.", TITLE, coloredName(id), money(r.buyout)))
+  setStatus(GREEN .. "Achat envoyé.|r")
   snipe.res[id], snipe.sel = nil, nil
+  buy.ui.prepare:SetEnabled(false)
   snipeRender()
 end
 
@@ -2493,10 +2523,9 @@ local function createSnipe()
   ui.empty:SetText("Premiers résultats dans quelques secondes...")
   ui.selText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ui.selText:SetPoint("BOTTOMLEFT", 10, 12)
-  ui.selText:SetPoint("RIGHT", -96, 0)
+  ui.selText:SetPoint("RIGHT", -10, 0)
   ui.selText:SetJustifyH("LEFT")
-  ui.buyItem = button(f, "Acheter", 80, 22, snipeBuyItem)
-  ui.buyItem:SetPoint("BOTTOMRIGHT", -10, 8)
+  ui.selText:SetText(GREY .. "Clic : afficher dans l'HV et dans le panneau d'achat · Clic droit : fiche|r")
   local acc = 0
   f:SetScript("OnUpdate", function(_, dt)
     acc = acc + dt
