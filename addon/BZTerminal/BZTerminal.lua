@@ -3,6 +3,7 @@
 -- téléchargé par la tâche Windows. Un /reload charge la dernière version.
 --
 -- BZT_DATA.names[id]        = { nom, qualité }
+-- Compteur de farm : /bz farm (chrono, or ramassé, valeur des objets lootés, or par heure)
 -- BZT_DATA.houses[key]      = { name, faction, ts, items = {...}, hist = {...} }
 --   items[id] = { min, médiane, médiane 7j, ventes 24h, min il y a 24h, prix min habituel 7j }  (cuivre/unité)
 --   hist[id]  = "age:min:med;..." (base 36, âge en heures, du plus ancien au plus récent)
@@ -918,6 +919,251 @@ end
 BINDING_HEADER_BZTERMINAL = "BZ Terminal"
 BINDING_NAME_BZTERMINAL_TOGGLE = "Ouvrir / fermer la recherche"
 
+-- ===================================================================== compteur de farm
+-- Chrono + or gagné pendant qu'il tourne : pièces ramassées + objets lootés, chaque objet valant
+-- le plus haut entre son prix HV (prix min habituel 7 j) et son prix chez le marchand
+-- (objets gris : prix marchand uniquement).
+
+local WATCH_TEX = "Interface\\Icons\\INV_Misc_PocketWatch_01"
+local farm -- la fenêtre (créée à la première ouverture)
+local lastMoney
+
+local function F() -- état sauvegardé : survit aux /reload et déconnexions
+  local s = initSaved()
+  s.farm = s.farm or { elapsed = 0, coins = 0, items = {} }
+  return s.farm
+end
+
+local function farmElapsed()
+  local f = F()
+  return f.elapsed + (f.since and (time() - f.since) or 0)
+end
+
+local function chronoText(sec)
+  sec = floor(sec)
+  return format("%02d:%02d:%02d", floor(sec / 3600), floor(sec % 3600 / 60), sec % 60)
+end
+
+-- valeur unitaire d'un objet : max(prix HV, prix marchand) ; renvoie valeur, "HV"/"vendeur"
+-- (objets gris : toujours le prix marchand)
+local function unitValue(id)
+  local _, _, quality, _, _, _, _, _, _, _, vendor = getInfo(id)
+  if quality == 0 then return vendor, "vendeur" end
+  local e = getHouse() and house.items[id]
+  local ah = e and (e[6] or e[1])
+  if ah and ah > (vendor or 0) then return ah, "HV" end
+  return vendor, "vendeur"
+end
+
+local function farmTotals()
+  local f, items, n = F(), 0, 0
+  for id, count in pairs(F().items) do
+    local v = unitValue(id)
+    items = items + (v or 0) * count
+    n = n + count
+  end
+  return f.coins, items, n
+end
+
+-- les échanges d'or avec un marchand, la boîte aux lettres, l'HV ou un joueur ne sont pas du farm
+local function trading()
+  for _, name in ipairs({ "MerchantFrame", "MailFrame", "TradeFrame", "AuctionHouseFrame", "AuctionFrame",
+                          "AuctionatorShoppingFrame" }) do
+    local fr = _G[name]
+    if fr and fr.IsVisible and fr:IsVisible() then return true end
+  end
+  return false
+end
+
+-- "Vous recevez le butin : %sx%d." -> motif Lua (fonctionne dans toutes les langues du jeu)
+local function lootPattern(fmt)
+  if type(fmt) ~= "string" then return nil end
+  fmt = fmt:gsub("([%(%)%.%+%-%*%?%[%]%^%$])", "%%%1")
+  fmt = fmt:gsub("%%s", "(.+)"):gsub("%%d", "(%%d+)")
+  return "^" .. fmt .. "$"
+end
+local LOOT_MULTI, LOOT_ONE = lootPattern(LOOT_ITEM_SELF_MULTIPLE), lootPattern(LOOT_ITEM_SELF)
+
+local function onLoot(msg)
+  local link, n
+  if LOOT_MULTI then link, n = msg:match(LOOT_MULTI) end
+  if not link and LOOT_ONE then link = msg:match(LOOT_ONE) end
+  local id = link and tonumber(link:match("item:(%d+)"))
+  if not id then return end
+  local items = F().items
+  items[id] = (items[id] or 0) + (tonumber(n) or 1)
+end
+
+local function farmRefresh()
+  if not farm or not farm:IsShown() then return end
+  local f = F()
+  local sec = farmElapsed()
+  local coins, items, n = farmTotals()
+  local total = coins + items
+  farm.chrono:SetText(chronoText(sec))
+  farm.state:SetText(f.since and (GREEN .. "en cours|r") or (GREY .. "en pause|r"))
+  farm.v.coins:SetText(money(coins))
+  farm.l.items:SetText(format("Objets (%d)", n))
+  farm.v.items:SetText(money(items))
+  farm.v.total:SetText(money(total))
+  farm.v.hour:SetText(sec >= 60 and money(total / sec * 3600) or GREY .. "—|r")
+  farm.toggle:SetText(f.since and "Pause" or (sec > 0 and "Reprendre" or "Démarrer"))
+end
+
+local function farmStart()
+  local f = F()
+  if f.since then return end
+  f.since = time()
+  lastMoney = GetMoney()
+  farmRefresh()
+end
+
+local function farmPause()
+  local f = F()
+  if not f.since then return end
+  f.elapsed, f.since = f.elapsed + (time() - f.since), nil
+  farmRefresh()
+end
+
+local function farmReset()
+  local s = initSaved()
+  local running = s.farm and s.farm.since
+  s.farm = { elapsed = 0, coins = 0, items = {}, since = running and time() or nil }
+  lastMoney = GetMoney()
+  farmRefresh()
+end
+
+local function itemsTooltip(owner)
+  GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+  GameTooltip:AddLine("Objets ramassés")
+  local list = {}
+  for id, count in pairs(F().items) do
+    local v, src = unitValue(id)
+    list[#list + 1] = { id = id, n = count, v = (v or 0) * count, src = src }
+  end
+  table.sort(list, function(a, b) return a.v > b.v end)
+  for i = 1, math.min(15, #list) do
+    local it = list[i]
+    GameTooltip:AddDoubleLine(coloredName(it.id) .. GREY .. " x" .. it.n .. "|r",
+                              money(it.v) .. GREY .. " " .. it.src .. "|r", 1, 1, 1, 1, 1, 1)
+  end
+  if #list > 15 then GameTooltip:AddLine(GREY .. "… et " .. (#list - 15) .. " autres|r") end
+  if #list == 0 then GameTooltip:AddLine(GREY .. "Rien pour l'instant.|r") end
+  GameTooltip:AddLine(GREY .. "Valeur : prix HV habituel (7 j) ou prix marchand, le plus haut (gris : marchand).|r", 1, 1, 1, true)
+  GameTooltip:Show()
+end
+
+local function buildFarm()
+  local f = CreateFrame("Frame", "BZTerminalFarm", UIParent, "BackdropTemplate")
+  f:SetSize(240, 168)
+  f:SetFrameStrata("MEDIUM")
+  f:SetClampedToScreen(true)
+  f:SetMovable(true)
+  f:EnableMouse(true)
+  f:RegisterForDrag("LeftButton")
+  f:SetScript("OnDragStart", f.StartMoving)
+  f:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    local p, _, rp, x, y = self:GetPoint()
+    F().pos = { p, rp, x, y }
+  end)
+  if f.SetBackdrop then
+    f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                    edgeSize = 14, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+    f:SetBackdropColor(0.05, 0.05, 0.05, 0.92)
+    f:SetBackdropBorderColor(1, 0.63, 0.16, 0.6)
+  end
+  local pos = F().pos
+  if pos then f:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4]) else f:SetPoint("CENTER", 300, 100) end
+
+  local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  title:SetPoint("TOPLEFT", 10, -8)
+  title:SetText(TITLE .. GREY .. " · farm|r")
+  local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+  close:SetSize(22, 22)
+  close:SetPoint("TOPRIGHT", -2, -2)
+
+  local watch = f:CreateTexture(nil, "ARTWORK")
+  watch:SetSize(28, 28)
+  watch:SetPoint("TOPLEFT", 10, -26)
+  watch:SetTexture(WATCH_TEX)
+  f.chrono = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+  f.chrono:SetPoint("LEFT", watch, "RIGHT", 8, 0)
+  f.state = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  f.state:SetPoint("RIGHT", f, "TOPRIGHT", -12, -40)
+
+  f.l, f.v = {}, {}
+  local rows = { { "coins", "Or ramassé" }, { "items", "Objets" }, { "total", "Total" }, { "hour", "Par heure" } }
+  for i, r in ipairs(rows) do
+    local y = -62 - (i - 1) * 18
+    local l = f:CreateFontString(nil, "OVERLAY", i >= 3 and "GameFontNormal" or "GameFontHighlightSmall")
+    l:SetPoint("TOPLEFT", 12, y)
+    l:SetText(r[2])
+    local v = f:CreateFontString(nil, "OVERLAY", i >= 3 and "GameFontHighlight" or "GameFontHighlightSmall")
+    v:SetPoint("TOPRIGHT", -12, y)
+    f.l[r[1]], f.v[r[1]] = l, v
+  end
+  -- survol de la ligne « Objets » : détail des objets ramassés
+  local hover = CreateFrame("Frame", nil, f)
+  hover:SetPoint("TOPLEFT", 8, -77)
+  hover:SetPoint("TOPRIGHT", -8, -77)
+  hover:SetHeight(18)
+  hover:EnableMouse(true)
+  hover:SetScript("OnEnter", itemsTooltip)
+  hover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  f.toggle = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  f.toggle:SetSize(105, 22)
+  f.toggle:SetPoint("BOTTOMLEFT", 10, 9)
+  f.toggle:SetScript("OnClick", function() if F().since then farmPause() else farmStart() end end)
+  local reset = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  reset:SetSize(105, 22)
+  reset:SetPoint("BOTTOMRIGHT", -10, 9)
+  reset:SetText("Remettre à zéro")
+  reset:SetScript("OnClick", farmReset)
+
+  local acc = 0
+  f:SetScript("OnUpdate", function(_, dt)
+    acc = acc + dt
+    if acc >= 1 then acc = 0; farmRefresh() end
+  end)
+  f:SetScript("OnShow", function() F().shown = true; farmRefresh() end)
+  f:SetScript("OnHide", function() F().shown = false end)
+  return f
+end
+
+function BZT_FarmToggle()
+  farm = farm or buildFarm()
+  if farm:IsShown() then farm:Hide() else farm:Show() end
+end
+BINDING_NAME_BZTERMINAL_FARM = "Compteur de farm (afficher / masquer)"
+
+local farmEv = CreateFrame("Frame")
+farmEv:RegisterEvent("PLAYER_LOGIN")
+farmEv:RegisterEvent("PLAYER_LOGOUT")
+farmEv:RegisterEvent("PLAYER_MONEY")
+farmEv:RegisterEvent("CHAT_MSG_LOOT")
+farmEv:SetScript("OnEvent", function(_, event, msg)
+  if event == "PLAYER_LOGIN" then
+    lastMoney = GetMoney()
+    local f = F()
+    if f.since then f.since = time() end -- le chrono ne compte pas le temps déconnecté
+    if f.shown then BZT_FarmToggle() end
+  elseif event == "PLAYER_LOGOUT" then
+    local f = F()
+    if f.since then f.elapsed, f.since = f.elapsed + (time() - f.since), time() end -- repris au retour
+  elseif event == "PLAYER_MONEY" then
+    local now = GetMoney()
+    local delta = now - (lastMoney or now)
+    lastMoney = now
+    if delta > 0 and F().since and not trading() then F().coins = F().coins + delta; farmRefresh() end
+  elseif event == "CHAT_MSG_LOOT" and F().since and type(msg) == "string" then
+    onLoot(msg)
+    farmRefresh()
+  end
+end)
+
+
 -- ===================================================================== déclencheurs
 
 -- Alt+clic sur un objet. Deux déclencheurs (le premier arrivé gagne, l'autre est ignoré) :
@@ -962,7 +1208,7 @@ end
 -- /bz                 ouvre / ferme la fenêtre
 -- /bz <texte>         recherche
 -- /bz <lien d'objet>  fiche de l'objet
--- /bz affaires | favoris | statut
+-- /bz affaires | favoris | statut | farm
 SLASH_BZTERMINAL1 = "/bz"
 SlashCmdList.BZTERMINAL = function(msg)
   msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -980,6 +1226,8 @@ SlashCmdList.BZTERMINAL = function(msg)
     openMain({ tab = "deals" })
   elseif cmd:find("^fav") then
     openMain({ tab = "fav" })
+  elseif cmd == "farm" or cmd == "gold" then
+    BZT_FarmToggle()
   elseif cmd == "diag" then
     diag = not diag
     print(TITLE .. " diag " .. (diag and "activé : survole des objets puis refais /bz diag pour arrêter" or "désactivé"))
