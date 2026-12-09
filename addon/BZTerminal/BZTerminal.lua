@@ -185,6 +185,7 @@ local function initSaved()
     saved.days = saved.days or 7
     saved.favClosed = saved.favClosed or {}   -- catégories de favoris repliées
     saved.dealClosed = saved.dealClosed or {} -- catégories d'affaires repliées
+    saved.refClosed = saved.refClosed or {}   -- catégories de refuges repliées
   end
   return saved
 end
@@ -886,12 +887,14 @@ local function listItems()
     end
     -- les plus gros marchés d'abord : on peut y stocker (et revendre) beaucoup sans bouger le prix
     table.sort(list, function(a, b) return a.gold > b.gold end)
+    local rows = {}
     for _, r in ipairs(list) do
-      out[#out + 1] = { id = r.id, right = priceOf(r.id) .. GREY .. format(" ±%d%%|r", floor(r.vol / 10 + 0.5)) }
+      rows[#rows + 1] = { id = r.id, right = priceOf(r.id) .. GREY .. format(" ±%d%%|r", floor(r.vol / 10 + 0.5)) }
     end
+    addGrouped(out, rows, initSaved().refClosed) -- par type, dans chaque type : les plus gros marchés d'abord
     local mk = house.market
-    main.count:SetText(#out == 0 and GREY .. "Pas encore assez de données (il faut l'analyse de volatilité).|r"
-      or format("%d refuges : liquides, stables, suivent le marché%s", #out,
+    main.count:SetText(#list == 0 and GREY .. "Pas encore assez de données (il faut l'analyse de volatilité).|r"
+      or format("%d refuges : liquides, stables, suivent le marché%s", #list,
                 mk and mk.infl7 and format(" (%+.0f %%/7 j)", mk.infl7) or ""))
   elseif tab == "deals" then
     local list, nDrop, nSlide = {}, 0, 0
@@ -1136,7 +1139,8 @@ local function sendLink(id)
 end
 
 local function toggleGroup(c)
-  local closed = main.tab == "deals" and initSaved().dealClosed or initSaved().favClosed
+  local s = initSaved()
+  local closed = main.tab == "deals" and s.dealClosed or main.tab == "refuge" and s.refClosed or s.favClosed
   closed[c] = not closed[c] or nil
   refreshList(true)
 end
