@@ -143,6 +143,7 @@ local function initSaved()
     saved.fav = saved.fav or {}
     saved.recent = saved.recent or {}
     saved.days = saved.days or 7
+    saved.favClosed = saved.favClosed or {} -- catégories de favoris repliées
   end
   return saved
 end
@@ -457,7 +458,19 @@ local function toggleFav(id)
   if main.current == id then selectItem(id, true) end
 end
 
--- contenu de la liste selon l'onglet : { {id=, right=texte de droite}, ... }
+-- favoris regroupés par type d'objet du jeu (ordre d'affichage, puis noms en français)
+local CLASS_ORDER = { 7, 0, 9, 5, 4, 2, 3, 1, 6, 11, 12, 13, 15 }
+local CLASS_NAME = { [0] = "Consommables", [1] = "Sacs", [2] = "Armes", [3] = "Gemmes", [4] = "Armures",
+                     [5] = "Composants", [6] = "Projectiles", [7] = "Artisanat", [9] = "Recettes", [11] = "Carquois",
+                     [12] = "Quête", [13] = "Clés", [15] = "Divers" }
+local getInstant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+
+local function classOf(id)
+  local cls = getInstant and select(6, getInstant(id))
+  return CLASS_NAME[cls] and cls or 15 -- inconnu -> Divers
+end
+
+-- contenu de la liste selon l'onglet : { {id=, right=texte de droite} ou {header=classe, text=}, ... }
 local function listItems()
   local tab, out = main.tab, {}
   local function priceOf(id)
@@ -465,12 +478,27 @@ local function listItems()
     return e and e[1] and money(e[1]) or GREY .. "pas en vente|r"
   end
   if tab == "fav" then
-    local ids = {}
-    for id in pairs(initSaved().fav) do ids[#ids + 1] = id end
-    table.sort(ids, function(a, b) return norm((nameOf(a))) < norm((nameOf(b))) end)
-    for _, id in ipairs(ids) do out[#out + 1] = { id = id, right = priceOf(id) } end
-    main.count:SetText(#out == 0 and GREY .. "Aucun favori : clic droit sur un objet pour l'ajouter.|r"
-                       or #out .. " favori" .. (#out > 1 and "s" or ""))
+    local groups, total = {}, 0
+    for id in pairs(initSaved().fav) do
+      local c = classOf(id)
+      groups[c] = groups[c] or {}
+      table.insert(groups[c], id)
+      total = total + 1
+    end
+    local closed = initSaved().favClosed
+    for _, c in ipairs(CLASS_ORDER) do
+      local ids = groups[c]
+      if ids then
+        table.sort(ids, function(a, b) return norm((nameOf(a))) < norm((nameOf(b))) end)
+        out[#out + 1] = { header = c, text = format("%s%s %s|r %s(%d)|r", AMBER, closed[c] and "+" or "-",
+                                                   CLASS_NAME[c], GREY, #ids) }
+        if not closed[c] then
+          for _, id in ipairs(ids) do out[#out + 1] = { id = id, right = priceOf(id) } end
+        end
+      end
+    end
+    main.count:SetText(total == 0 and GREY .. "Aucun favori : clic droit sur un objet pour l'ajouter.|r"
+                       or total .. " favori" .. (total > 1 and "s" or "") .. GREY .. " · clic sur une catégorie pour la replier|r")
   elseif tab == "deals" then
     local list = {}
     for id, e in pairs(house.items) do
@@ -503,7 +531,16 @@ local function updateRows()
   local list, fav = main.list, initSaved().fav
   for i, row in ipairs(main.rows) do
     local it = list[main.offset + i]
-    if it then
+    row.header = it and it.header or false
+    if it and it.header then -- titre de catégorie (favoris)
+      row.id = nil
+      row.icon:SetTexture(nil)
+      row.name:SetText(it.text)
+      row.right:SetText("")
+      row.sel:Hide()
+      row.cur:SetShown(main.offset + i == main.cursor)
+      row:Show()
+    elseif it then
       row.id = it.id
       row.icon:SetTexture(itemIcon(it.id))
       row.name:SetText((fav[it.id] and STAR .. " " or "") .. coloredName(it.id))
@@ -619,7 +656,14 @@ local function sendLink(id)
   end
 end
 
+local function toggleGroup(c)
+  local closed = initSaved().favClosed
+  closed[c] = not closed[c] or nil
+  refreshList(true)
+end
+
 local function rowClick(row, button)
+  if row.header then return toggleGroup(row.header) end
   local id = row.id
   if not id then return end
   if button == "RightButton" then return toggleFav(id) end
@@ -703,7 +747,7 @@ local function createMain()
   end)
   sb:SetScript("OnEnterPressed", function()
     local it = f.list[f.cursor]
-    if it then selectItem(it.id) end
+    if it and it.header then toggleGroup(it.header) elseif it then selectItem(it.id) end
   end)
   sb:SetScript("OnEscapePressed", function(self)
     if self:GetText() ~= "" then self:SetText("") else self:ClearFocus(); f:Hide() end
