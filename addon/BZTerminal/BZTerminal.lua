@@ -2327,7 +2327,7 @@ end
 local function snipeTooltip(row)
   local id = row.id
   local r = id and snipe.res[id]
-  if not r then return end
+  if not r or r.none then return end
   local e = entry(id)
   GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
   GameTooltip:AddLine(coloredName(id))
@@ -2372,7 +2372,7 @@ local function snipeClick(row, btn)
   end
   local id = row.id
   local r = id and snipe.res[id]
-  if not r then return end
+  if not r or r.none then return end
   if btn == "RightButton" then return openItem(id) end
   snipe.sel = id
   showInAH(id, r)
@@ -2407,6 +2407,14 @@ function buy.renderItem()
   ui.ql:Hide(); ui.qty:Hide(); ui.confirm:Hide()
   resetQuote()
   ui.name:SetText(coloredName(id))
+  ui.prepare:SetText("Acheter")
+  if r.none then -- plus aucune annonce (achetée entre-temps, ou réponse vide du serveur)
+    for i = 1, BUY_ROWS do ui.rows[i]:Hide() end
+    ui.more:SetText("")
+    ui.plan:SetText(GREY .. "Plus aucune annonce trouvée (déjà achetée ?). Nouvelle vérification au prochain tour.|r")
+    ui.prepare:SetEnabled(false)
+    return setStatus("")
+  end
   local list = r.list or {}
   for i = 1, BUY_ROWS do
     local t, row = list[i], ui.rows[i]
