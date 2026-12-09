@@ -2129,7 +2129,7 @@ local SNIPE_RH = 18
 local SNIPE_SORTS = { { sortOrder = Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price or 0,
                         reverseSort = false } }
 
-local snipe = { res = {}, targets = {}, idx = 0, offset = 0, alerted = {}, sent = {} }
+local snipe = { res = {}, targets = {}, idx = 0, offset = 0, alerted = {}, sent = {}, more = {} }
 
 local function itemKey(id)
   if AHC.MakeItemKey then return AHC.MakeItemKey(id) end
@@ -2137,7 +2137,24 @@ local function itemKey(id)
 end
 
 local function sendQuery(id)
+  snipe.more[id] = 0
   AHC.SendSearchQuery(itemKey(id), SNIPE_SORTS, true)
+end
+
+-- Le serveur envoie les annonces par paquets : on demande la suite tant qu'il en reste (10 paquets au plus),
+-- sinon les moins chères peuvent manquer (les objets non empilables ne sont pas forcément triés par prix).
+local function askMore(id, key)
+  local n = snipe.more[id] or 0
+  if n >= 10 then return end
+  if key then
+    if AHC.HasFullItemSearchResults and not AHC.HasFullItemSearchResults(key) and AHC.RequestMoreItemSearchResults then
+      snipe.more[id] = n + 1
+      AHC.RequestMoreItemSearchResults(key)
+    end
+  elseif AHC.HasFullCommoditySearchResults and not AHC.HasFullCommoditySearchResults(id) and AHC.RequestMoreCommoditySearchResults then
+    snipe.more[id] = n + 1
+    AHC.RequestMoreCommoditySearchResults(id)
+  end
 end
 
 -- objets surveillés : favoris, puis affaires, puis les plus échangés (ventes/jour x prix)
@@ -2217,6 +2234,7 @@ local function snipeGot(id, key)
   local mine = snipe.querying == id
   if not (mine or snipe.res[id] or snipe.sent[id]) then return false end
   if mine then snipe.querying = nil end
+  if key then askMore(id, key) end
   local r = key and readItem(id, key) or readCommodity(id)
   r.at = GetTime()
   snipe.res[id] = r
@@ -2561,11 +2579,19 @@ local buyEv = CreateFrame("Frame")
 if AHC and AHC.StartCommoditiesPurchase then
   for _, e in ipairs({ "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE",
                        "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_CLOSED",
-                       "AUCTION_HOUSE_SHOW", "ITEM_SEARCH_RESULTS_UPDATED" }) do
+                       "AUCTION_HOUSE_SHOW", "ITEM_SEARCH_RESULTS_UPDATED",
+                       "ITEM_SEARCH_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_ADDED" }) do
     pcall(buyEv.RegisterEvent, buyEv, e)
   end
 end
 buyEv:SetScript("OnEvent", function(_, event, a, b)
+  -- paquet d'annonces supplémentaire : traité comme une mise à jour
+  if event == "ITEM_SEARCH_RESULTS_ADDED" then event = "ITEM_SEARCH_RESULTS_UPDATED"
+  elseif event == "COMMODITY_SEARCH_RESULTS_ADDED" then event = "COMMODITY_SEARCH_RESULTS_UPDATED"
+  elseif event == "ITEM_SEARCH_RESULTS_UPDATED" or event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+    local id = type(a) == "table" and a.itemID or a
+    if id then snipe.more[id] = 0 end -- nouvelle recherche : on pourra redemander la suite
+  end
   if event == "AUCTION_HOUSE_SHOW" then
     -- l'objet que tu ouvres toi-même dans l'HV (ou via la liste de snipe) : le panneau d'achat le suit
     if AuctionHouseFrame and AuctionHouseFrame.SelectBrowseResult and not snipe.hooked then
@@ -2589,13 +2615,12 @@ buyEv:SetScript("OnEvent", function(_, event, a, b)
     if snipe.want == a then snipe.want = nil end
     if initSaved().buyOff or not getHouse() then return end
     if not buy.ui then createBuy() end
-    if a ~= buy.id then setStatus("") end
+    local same = a == buy.id and not buy.item
+    if not same then setStatus("") end
     buy.id = a
-    if AHC.HasFullCommoditySearchResults and not AHC.HasFullCommoditySearchResults(a) and AHC.RequestMoreCommoditySearchResults then
-      AHC.RequestMoreCommoditySearchResults(a)
-    end
+    askMore(a)
     buy.book = readBook(a)
-    if not buy.pending then renderBuy() end
+    if not buy.pending and not (same and buy.quote) then renderBuy() end
     buy.ui.frame:Show()
     placeBuy()
   elseif event == "COMMODITY_PRICE_UPDATED" then
