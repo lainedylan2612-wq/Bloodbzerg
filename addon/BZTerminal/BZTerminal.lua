@@ -1138,6 +1138,66 @@ function BZT_FarmToggle()
 end
 BINDING_NAME_BZTERMINAL_FARM = "Compteur de farm (afficher / masquer)"
 
+-- bouton rond au bord de la minimap : clic = compteur de farm, clic droit = recherche, glisser = déplacer
+local minimapBtn
+
+local function placeMinimapButton()
+  local a = math.rad(initSaved().mmAngle or 200)
+  local r = Minimap:GetWidth() / 2 + 5
+  minimapBtn:ClearAllPoints()
+  minimapBtn:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * r, math.sin(a) * r)
+end
+
+local function buildMinimapButton()
+  if minimapBtn or not Minimap then return end
+  local b = CreateFrame("Button", "BZTerminalMinimapButton", Minimap)
+  b:SetSize(31, 31)
+  b:SetFrameStrata("MEDIUM")
+  b:SetFrameLevel(8)
+  b:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+  local bg = b:CreateTexture(nil, "BACKGROUND")
+  bg:SetSize(20, 20)
+  bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+  bg:SetPoint("TOPLEFT", 7, -5)
+  local icon = b:CreateTexture(nil, "ARTWORK")
+  icon:SetSize(18, 18)
+  icon:SetTexture(WATCH_TEX)
+  icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+  icon:SetPoint("TOPLEFT", 7, -6)
+  local border = b:CreateTexture(nil, "OVERLAY")
+  border:SetSize(53, 53)
+  border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+  border:SetPoint("TOPLEFT")
+
+  b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  b:SetScript("OnClick", function(_, btn)
+    if btn == "RightButton" then BZT_Toggle() else BZT_FarmToggle() end
+  end)
+  b:RegisterForDrag("LeftButton")
+  b:SetScript("OnDragStart", function(self)
+    self:SetScript("OnUpdate", function()
+      local mx, my = Minimap:GetCenter()
+      local px, py = GetCursorPosition()
+      local s = Minimap:GetEffectiveScale()
+      initSaved().mmAngle = math.deg(math.atan2(py / s - my, px / s - mx))
+      placeMinimapButton()
+    end)
+  end)
+  b:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
+  b:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:AddLine(TITLE)
+    GameTooltip:AddLine("Clic : compteur de farm", 1, 1, 1)
+    GameTooltip:AddLine("Clic droit : recherche d'objets", 1, 1, 1)
+    GameTooltip:AddLine(GREY .. "Glisser : déplacer autour de la minimap|r")
+    GameTooltip:Show()
+  end)
+  b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  minimapBtn = b
+  placeMinimapButton()
+  b:SetShown(not initSaved().mmHidden)
+end
+
 local farmEv = CreateFrame("Frame")
 farmEv:RegisterEvent("PLAYER_LOGIN")
 farmEv:RegisterEvent("PLAYER_LOGOUT")
@@ -1149,6 +1209,7 @@ farmEv:SetScript("OnEvent", function(_, event, msg)
     local f = F()
     if f.since then f.since = time() end -- le chrono ne compte pas le temps déconnecté
     if f.shown then BZT_FarmToggle() end
+    buildMinimapButton()
   elseif event == "PLAYER_LOGOUT" then
     local f = F()
     if f.since then f.elapsed, f.since = f.elapsed + (time() - f.since), time() end -- repris au retour
@@ -1228,6 +1289,12 @@ SlashCmdList.BZTERMINAL = function(msg)
     openMain({ tab = "fav" })
   elseif cmd == "farm" or cmd == "gold" then
     BZT_FarmToggle()
+  elseif cmd == "minimap" then
+    local s = initSaved()
+    s.mmHidden = not s.mmHidden
+    buildMinimapButton()
+    if minimapBtn then minimapBtn:SetShown(not s.mmHidden) end
+    print(TITLE .. " : bouton de la minimap " .. (s.mmHidden and "masqué (/bz minimap pour le remettre)" or "affiché"))
   elseif cmd == "diag" then
     diag = not diag
     print(TITLE .. " diag " .. (diag and "activé : survole des objets puis refais /bz diag pour arrêter" or "désactivé"))
