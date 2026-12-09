@@ -2124,7 +2124,7 @@ local SNIPE_RH = 18
 local SNIPE_SORTS = { { sortOrder = Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price or 0,
                         reverseSort = false } }
 
-local snipe = { res = {}, targets = {}, idx = 0, offset = 0, alerted = {} }
+local snipe = { res = {}, targets = {}, idx = 0, offset = 0, alerted = {}, sent = {} }
 
 local function itemKey(id)
   if AHC.MakeItemKey then return AHC.MakeItemKey(id) end
@@ -2234,6 +2234,7 @@ local function snipeTick()
   if AHC.IsThrottledMessageSystemReady and not AHC.IsThrottledMessageSystemReady() then return end
   snipe.idx = snipe.idx + 1
   snipe.querying, snipe.sentAt = snipe.targets[snipe.idx], now
+  snipe.sent[snipe.querying] = now
   sendQuery(snipe.querying)
 end
 
@@ -2495,6 +2496,13 @@ if AHC and AHC.StartCommoditiesPurchase then
 end
 buyEv:SetScript("OnEvent", function(_, event, a, b)
   if event == "AUCTION_HOUSE_SHOW" then
+    -- l'objet que tu ouvres toi-même dans l'HV (ou via la liste de snipe) : le panneau d'achat le suit
+    if AuctionHouseFrame and AuctionHouseFrame.SelectBrowseResult and not snipe.hooked then
+      snipe.hooked = true
+      hooksecurefunc(AuctionHouseFrame, "SelectBrowseResult", function(_, br)
+        if type(br) == "table" and type(br.itemKey) == "table" then snipe.want = br.itemKey.itemID end
+      end)
+    end
     snipeOpen()
   elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
     if type(a) == "table" then snipeGot(a.itemID, a) end
@@ -2504,6 +2512,9 @@ buyEv:SetScript("OnEvent", function(_, event, a, b)
     buy.pending, buy.quote, snipe.querying = nil, nil, nil
   elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
     if snipeGot(a) then return end -- recherche du scan : ne change pas le panneau d'achat
+    -- réponse tardive ou en double d'une recherche du scan : le panneau d'achat ne change pas d'objet
+    local sentAt = snipe.sent[a]
+    if a ~= snipe.want and a ~= buy.id and sentAt and GetTime() - sentAt < 20 then return end
     if snipe.want == a then snipe.want = nil end
     if initSaved().buyOff or not getHouse() then return end
     if not buy.ui then createBuy() end
