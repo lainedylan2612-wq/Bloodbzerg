@@ -1859,6 +1859,307 @@ farmEv:SetScript("OnEvent", function(_, event, msg)
 end)
 
 
+-- ===================================================================== achat de stock (HV)
+-- Quand l'HV affiche un objet empilable (« marchandise »), un panneau à droite de l'HV lit le carnet
+-- d'annonces en direct et calcule combien acheter pour revendre avec profit au prix habituel.
+-- L'achat se fait en 2 clics (règle de Blizzard : un clic par action d'achat) :
+--   « Préparer » demande au serveur le prix exact, « Confirmer » achète tout en une commande.
+local BUY_MAX_DAYS = 7          -- n'achète pas plus que ce qui s'écoule en 7 jours au rythme des ventes
+local BUY_MIN_ROI = 0.10        -- profit minimum (10 % du coût) pour conseiller un achat
+local BUY_MIN_GAIN = 2000       -- et au moins 20 pa de gain
+local BUY_SLIP = 1.02           -- prix confirmé > 2 % au-dessus du prévu : on n'achète pas
+local BUY_ROWS = 8
+local AHC = C_AuctionHouse
+
+local buy = { book = {}, plan = nil }
+
+-- carnet d'annonces : paliers { price, qty } du moins cher au plus cher (sans tes propres annonces)
+local function readBook(id)
+  local book = {}
+  local n = AHC.GetNumCommoditySearchResults(id) or 0
+  for i = 1, n do
+    local r = AHC.GetCommoditySearchResultInfo(id, i)
+    if r and r.unitPrice and r.quantity then
+      local q = r.quantity - (r.numOwnerItems or 0)
+      if q > 0 then
+        local last = book[#book]
+        if last and last.price == r.unitPrice then last.qty = last.qty + q
+        else book[#book + 1] = { price = r.unitPrice, qty = q } end
+      end
+    end
+  end
+  return book
+end
+
+-- coût d'achat de `units` unités dans le carnet ; renvoie coût, prix du dernier palier touché, prix suivant
+local function costOf(book, units)
+  local cost, left = 0, units
+  for i, t in ipairs(book) do
+    local take = math.min(left, t.qty)
+    cost, left = cost + take * t.price, left - take
+    if left <= 0 then
+      local nextPrice = take < t.qty and t.price or (book[i + 1] and book[i + 1].price)
+      return cost, t.price, nextPrice
+    end
+  end
+  return cost, book[#book] and book[#book].price, nil, left -- carnet trop court
+end
+
+-- prix de revente visé : le plus prudent entre le prix habituel (7 j) et le niveau des 48 h
+local function resaleRef(e)
+  if not e then return nil end
+  local r = e[6]
+  if e[12] and (not r or e[12] < r) then r = e[12] end
+  return r
+end
+
+-- gain si on achète `units` : on revend au prix habituel, mais jamais au-dessus de la prochaine annonce restante
+local function evaluate(book, units, ref)
+  local cost, top, nextPrice, missing = costOf(book, units)
+  if missing then return nil end
+  local sell = ref
+  if nextPrice and nextPrice - 1 < sell then sell = nextPrice - 1 end
+  local gain = floor(units * sell * AH_CUT - cost)
+  return { units = units, cost = cost, top = top, sell = sell, gain = gain, roi = cost > 0 and gain / cost or 0 }
+end
+
+-- meilleur plan : on essaie chaque palier entier (et le palier partiel imposé par les limites)
+local function bestPlan(id, book)
+  local e = entry(id)
+  local ref = resaleRef(e)
+  if not ref then return nil, "Pas de prix habituel pour cet objet (pas assez de relevés)." end
+  local perDay = e[8] and e[8] / 10
+  local maxUnits = perDay and math.max(1, floor(perDay * BUY_MAX_DAYS)) or math.huge
+  local cap = initSaved().buyCap or 500000
+  local best, units, cost = nil, 0, 0
+  for _, t in ipairs(book) do
+    local q = math.min(t.qty, maxUnits - units, floor((cap - cost) / t.price))
+    if q <= 0 then break end
+    units, cost = units + q, cost + q * t.price
+    local p = evaluate(book, units, ref)
+    if p and (not best or p.gain > best.gain) then best = p end
+    if q < t.qty then break end -- limite atteinte au milieu d'un palier
+  end
+  if not best or best.gain < BUY_MIN_GAIN or best.roi < BUY_MIN_ROI then
+    return nil, "Pas d'achat rentable : le stock pas cher ne se revend pas assez au-dessus (prix habituel "
+      .. money(ref) .. ")."
+  end
+  best.ref, best.perDay = ref, perDay
+  return best
+end
+
+local function daysText(units, perDay)
+  if not perDay or perDay <= 0 then return RED .. "objet qui ne se vend pas|r" end
+  local d = units / perDay
+  return (d <= 2 and GREEN or d <= 5 and AMBER or RED) .. (d < 1 and "< 1 jour" or format("~%d jours", floor(d + 0.5))) .. "|r"
+end
+
+local function setStatus(text) buy.ui.status:SetText(text or "") end
+
+local function resetQuote()
+  buy.quote = nil
+  if buy.ui then
+    buy.ui.confirm:Disable()
+    buy.ui.quote:SetText("")
+  end
+end
+
+local function renderBuy()
+  local ui, id = buy.ui, buy.id
+  if not (ui and id) then return end
+  ui.name:SetText(coloredName(id))
+  local book = buy.book
+  local plan, why = bestPlan(id, book)
+  buy.plan = plan
+  local planUnits = plan and plan.units or 0
+  local cum = 0
+  for i = 1, BUY_ROWS do
+    local t, row = book[i], ui.rows[i]
+    if t then
+      cum = cum + t.qty
+      local inPlan = cum - t.qty < planUnits
+      row:SetText(format("%s%s|r  x%d  %s(%d)|r", inPlan and GREEN or "|cffdddddd", money(t.price), t.qty, GREY, cum))
+      row:Show()
+    else
+      row:Hide()
+    end
+  end
+  ui.more:SetText(#book > BUY_ROWS and format("%s+ %d autres paliers|r", GREY, #book - BUY_ROWS) or "")
+  if plan then
+    ui.plan:SetText(format("Acheter %s%d|r unités jusqu'à %s\nCoût %s · revente %s\nGain estimé %s%s|r (%+d %%) · écoulement %s",
+      AMBER, plan.units, money(plan.top), money(plan.cost), money(plan.sell), GREEN, money(plan.gain),
+      floor(plan.roi * 100 + 0.5), daysText(plan.units, plan.perDay)))
+    ui.qty:SetText(tostring(plan.units))
+  else
+    ui.plan:SetText(GREY .. (why or "") .. "|r")
+    ui.qty:SetText("")
+  end
+  ui.prepare:SetEnabled(plan ~= nil)
+  resetQuote()
+end
+
+local function wantedUnits()
+  local n = tonumber(buy.ui.qty:GetText() or "")
+  return n and n > 0 and floor(n) or nil
+end
+
+local function prepare()
+  local id, n = buy.id, wantedUnits()
+  if not (id and n) then return end
+  local p = evaluate(buy.book, n, resaleRef(entry(id)) or 0)
+  if not p then return setStatus(RED .. "Pas assez d'unités en vente.|r") end
+  local cap = initSaved().buyCap or 500000
+  if p.cost > cap then return setStatus(RED .. "Au-dessus de ton plafond (" .. money(cap) .. ", /bz plafond <po>).|r") end
+  if p.cost > GetMoney() then return setStatus(RED .. "Pas assez d'or.|r") end
+  buy.pending = { id = id, units = n, cost = p.cost }
+  resetQuote()
+  setStatus(GREY .. "Demande du prix au serveur...|r")
+  AHC.StartCommoditiesPurchase(id, n)
+end
+
+local function confirm()
+  local q = buy.quote
+  if not q then return end
+  AHC.ConfirmCommoditiesPurchase(q.id, q.units)
+  buy.ui.confirm:Disable()
+  setStatus(GREY .. "Achat en cours...|r")
+end
+
+local function createBuy()
+  local f = CreateFrame("Frame", "BZTerminalBuy", AuctionHouseFrame or UIParent,
+                        BackdropTemplateMixin and "BackdropTemplate" or nil)
+  f:SetSize(270, 345)
+  if AuctionHouseFrame then f:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 4, 0) else f:SetPoint("CENTER", 400, 0) end
+  if f.SetBackdrop then
+    f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                    edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+    f:SetBackdropColor(0.05, 0.05, 0.07, 0.95)
+  end
+  local ui = { frame = f, rows = {} }
+  local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  title:SetPoint("TOPLEFT", 10, -9)
+  title:SetText(TITLE .. " · achat de stock")
+  local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+  close:SetPoint("TOPRIGHT", 0, 0)
+  close:SetScript("OnClick", function() f:Hide() end)
+  ui.name = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  ui.name:SetPoint("TOPLEFT", 10, -30)
+  ui.name:SetPoint("RIGHT", -10, 0)
+  ui.name:SetJustifyH("LEFT")
+  ui.name:SetWordWrap(false)
+  local head = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  head:SetPoint("TOPLEFT", 10, -50)
+  head:SetText("Annonces en vente (prix · quantité · cumul)")
+  for i = 1, BUY_ROWS do
+    local r = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r:SetPoint("TOPLEFT", 14, -52 - i * 14)
+    r:SetJustifyH("LEFT")
+    ui.rows[i] = r
+  end
+  ui.more = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  ui.more:SetPoint("TOPLEFT", 14, -52 - (BUY_ROWS + 1) * 14)
+  ui.plan = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  ui.plan:SetPoint("TOPLEFT", 10, -200)
+  ui.plan:SetPoint("RIGHT", -10, 0)
+  ui.plan:SetJustifyH("LEFT")
+  ui.plan:SetSpacing(3)
+
+  local ql = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  ql:SetPoint("TOPLEFT", 10, -256)
+  ql:SetText("Quantité")
+  ui.qty = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+  ui.qty:SetSize(60, 20)
+  ui.qty:SetPoint("LEFT", ql, "RIGHT", 10, 0)
+  ui.qty:SetAutoFocus(false)
+  ui.qty:SetNumeric(true)
+  ui.qty:SetScript("OnTextChanged", function(_, user)
+    if not user then return end
+    resetQuote()
+    local n = wantedUnits()
+    local p = n and evaluate(buy.book, n, resaleRef(entry(buy.id)) or 0)
+    setStatus(p and format("%d unités : coût %s, gain estimé %s", n, money(p.cost),
+                           (p.gain >= 0 and GREEN or RED) .. money(math.abs(p.gain)) .. (p.gain < 0 and " de perte" or "") .. "|r")
+              or (n and RED .. "Pas assez d'unités en vente.|r" or ""))
+  end)
+  ui.qty:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+
+  ui.prepare = button(f, "1. Préparer", 120, 22, prepare)
+  ui.prepare:SetPoint("TOPLEFT", 10, -280)
+  ui.confirm = button(f, "2. Confirmer", 120, 22, confirm)
+  ui.confirm:SetPoint("LEFT", ui.prepare, "RIGHT", 8, 0)
+  ui.confirm:Disable()
+  ui.quote = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  ui.quote:SetPoint("TOPLEFT", 10, -306)
+  ui.quote:SetPoint("RIGHT", -10, 0)
+  ui.quote:SetJustifyH("LEFT")
+  ui.status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  ui.status:SetPoint("TOPLEFT", 10, -324)
+  ui.status:SetPoint("RIGHT", -10, 0)
+  ui.status:SetJustifyH("LEFT")
+  f:Hide()
+  buy.ui = ui
+end
+
+local buyEv = CreateFrame("Frame")
+if AHC and AHC.StartCommoditiesPurchase then
+  for _, e in ipairs({ "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE",
+                       "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_CLOSED" }) do
+    pcall(buyEv.RegisterEvent, buyEv, e)
+  end
+end
+buyEv:SetScript("OnEvent", function(_, event, a, b)
+  if event == "AUCTION_HOUSE_CLOSED" then
+    if buy.ui then buy.ui.frame:Hide() end
+    buy.pending, buy.quote = nil, nil
+  elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+    if initSaved().buyOff or not getHouse() then return end
+    if not buy.ui then createBuy() end
+    if a ~= buy.id then setStatus("") end
+    buy.id = a
+    if AHC.HasFullCommoditySearchResults and not AHC.HasFullCommoditySearchResults(a) and AHC.RequestMoreCommoditySearchResults then
+      AHC.RequestMoreCommoditySearchResults(a)
+    end
+    buy.book = readBook(a)
+    if not buy.pending then renderBuy() end
+    buy.ui.frame:Show()
+  elseif event == "COMMODITY_PRICE_UPDATED" then
+    local p = buy.pending
+    if not (p and buy.ui) then return end -- achat lancé par l'HV elle-même : pas le nôtre
+    buy.pending = nil
+    local total = b
+    if total > p.cost * BUY_SLIP then
+      buy.ui.quote:SetText(format("%sLe prix a bougé : %s au lieu de %s. Refais « Préparer ».|r", RED, money(total), money(p.cost)))
+      if AHC.CancelCommoditiesPurchase then AHC.CancelCommoditiesPurchase() end
+      setStatus("")
+      return
+    end
+    buy.quote = { id = p.id, units = p.units, total = total }
+    buy.ui.quote:SetText(format("Prix confirmé : %s%s|r pour %d (%s / u)", AMBER, money(total), p.units, money(total / p.units)))
+    buy.ui.confirm:Enable()
+    setStatus(GREY .. "Clique « Confirmer » pour acheter.|r")
+  elseif event == "COMMODITY_PRICE_UNAVAILABLE" then
+    if not buy.pending then return end
+    buy.pending = nil
+    setStatus(RED .. "Le serveur n'a pas pu donner de prix (stock parti ?). Refais « Préparer ».|r")
+  elseif event == "COMMODITY_PURCHASE_SUCCEEDED" then
+    if not buy.quote then return end
+    local q = buy.quote
+    buy.quote = nil
+    setStatus(format("%sAcheté : %d pour %s.|r", GREEN, q.units, money(q.total)))
+    print(format("%s : acheté %d x %s pour %s.", TITLE, q.units, coloredName(q.id), money(q.total)))
+  elseif event == "COMMODITY_PURCHASE_FAILED" then
+    if not buy.quote then return end
+    buy.quote = nil
+    setStatus(RED .. "Achat refusé par le serveur. Refais « Préparer ».|r")
+  end
+end)
+
+-- /bz plafond <po> : dépense maximale par achat
+function BZT_SetBuyCap(po)
+  initSaved().buyCap = floor(po * 10000)
+  print(format("%s : plafond d'achat de stock = %s", TITLE, money(saved.buyCap)))
+end
+
 -- ===================================================================== déclencheurs
 
 -- Alt+clic sur un objet. Deux déclencheurs (le premier arrivé gagne, l'autre est ignoré) :
@@ -1904,6 +2205,7 @@ end
 -- /bz <texte>         recherche
 -- /bz <lien d'objet>  fiche de l'objet
 -- /bz affaires | favoris | statut | farm
+-- /bz plafond <po>    dépense max par achat de stock ; /bz achat : active/désactive le panneau
 SLASH_BZTERMINAL1 = "/bz"
 SlashCmdList.BZTERMINAL = function(msg)
   msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -1934,6 +2236,15 @@ SlashCmdList.BZTERMINAL = function(msg)
   elseif cmd == "diag" then
     diag = not diag
     print(TITLE .. " diag " .. (diag and "activé : survole des objets puis refais /bz diag pour arrêter" or "désactivé"))
+  elseif cmd:find("^plafond") then
+    local po = tonumber(cmd:match("(%d+)"))
+    if po then BZT_SetBuyCap(po)
+    else print(format("%s : plafond d'achat = %s (change-le avec /bz plafond <po>)", TITLE, money(initSaved().buyCap or 500000))) end
+  elseif cmd == "achat" then
+    local s = initSaved()
+    s.buyOff = not s.buyOff or nil
+    if s.buyOff and BZTerminalBuy then BZTerminalBuy:Hide() end
+    print(TITLE .. " : panneau d'achat de stock " .. (s.buyOff and "désactivé" or "activé") .. " (/bz achat pour changer)")
   elseif cmd == "statut" or cmd == "status" then
     status()
   else
