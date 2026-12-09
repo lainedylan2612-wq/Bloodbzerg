@@ -2140,7 +2140,7 @@ local SNIPE_RH = 18
 local SNIPE_SORTS = { { sortOrder = Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price or 0,
                         reverseSort = false } }
 
-local snipe = { res = {}, targets = {}, idx = 0, offset = 0, alerted = {}, sent = {}, more = {} }
+local snipe = { res = {}, targets = {}, idx = 0, offset = 0, alerted = {}, sent = {}, more = {}, skip = {} }
 
 local function itemKey(id)
   if AHC.MakeItemKey then return AHC.MakeItemKey(id) end
@@ -2169,12 +2169,24 @@ local function askMore(id, key)
 end
 
 -- objets surveillés : favoris, puis affaires, puis les plus échangés (ventes/jour x prix)
+-- achat-revente rapide : seulement les objets empilables d'artisanat, consommables et composants
+local SNIPE_CLASSES = { [7] = true, [0] = true, [5] = true }
+
+local function snipeWanted(id)
+  if snipe.skip[id] or not SNIPE_CLASSES[classOf(id)] then return false end
+  local stack = select(8, getInfo(id))
+  return not (stack and stack <= 1)
+end
+
 local function snipeTargets()
   local h, s = getHouse(), initSaved()
   local out, seen, max = {}, {}, s.snipeMax or SNIPE_MAX
   if not h then return out end
   local function add(id)
-    if #out < max and not seen[id] and resaleRef(entry(id)) then seen[id] = true; out[#out + 1] = id end
+    if #out < max and not seen[id] and resaleRef(entry(id)) and snipeWanted(id) then
+      seen[id] = true
+      out[#out + 1] = id
+    end
   end
   for id in pairs(s.fav) do add(id) end
   local deals, rest = {}, {}
@@ -2245,6 +2257,11 @@ local function snipeGot(id, key)
   local mine = snipe.querying == id
   if not (mine or snipe.res[id] or snipe.sent[id]) then return false end
   if mine then snipe.querying = nil end
+  if key and buy.item ~= id then -- objet non empilable : pas pour le snipe, on ne le cherche plus
+    snipe.skip[id], snipe.res[id] = true, nil
+    if snipeRender then snipeRender() end
+    return mine
+  end
   if key then askMore(id, key) end
   local r = key and readItem(id, key) or readCommodity(id)
   r.at = GetTime()
@@ -2291,7 +2308,8 @@ local function snipeStatus()
     state = format("Prochain tour dans %d s", math.max(0, math.ceil(SNIPE_PERIOD - (GetTime() - snipe.cycleAt))))
   else state = GREY .. "Démarrage...|r" end
   ui.state:SetText(state)
-  ui.count:SetText(format("%s%d occasion%s|r · %d objets suivis", opp > 0 and GREEN or GREY, opp, opp > 1 and "s" or "", n))
+  ui.count:SetText(format("%s%d occasion%s|r · %d sous le prix normal · %d suivis", opp > 0 and GREEN or GREY, opp,
+                          opp > 1 and "s" or "", snipe.below or 0, n))
   ui.pause:SetText(snipe.paused and "Reprendre" or "Pause")
 end
 
@@ -2301,7 +2319,7 @@ local function snipeSorted()
     if not r.none then
       local ref = resaleRef(entry(id))
       r.pct = ref and ref > 0 and (r.price / ref - 1) * 100 or 0
-      list[#list + 1] = id
+      if r.pct < 0 then list[#list + 1] = id end -- seulement ce qui est sous son prix normal
     end
   end
   table.sort(list, function(a, b)
@@ -2318,6 +2336,7 @@ function snipeRender()
   local ui = snipe.ui
   if not ui then return end
   local sorted = snipeSorted()
+  snipe.below = #sorted
   local items = {}
   for i, id in ipairs(sorted) do items[i] = { id = id } end
   local list = {}
@@ -2498,7 +2517,7 @@ local function createSnipe()
   local ui = { frame = f, rows = {} }
   local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   title:SetPoint("TOPLEFT", 10, -9)
-  title:SetText(TITLE .. " · snipe en direct")
+  title:SetText(TITLE .. " · snipe composants")
   local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
   close:SetPoint("TOPRIGHT", 0, 0)
   close:SetScript("OnClick", function() f:Hide(); placeBuy() end)
@@ -2558,7 +2577,7 @@ local function createSnipe()
   end)
   ui.empty = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   ui.empty:SetPoint("TOPLEFT", 14, -86)
-  ui.empty:SetText("Premiers résultats dans quelques secondes...")
+  ui.empty:SetText("Rien sous son prix normal pour l'instant.\nLa liste se remplit pendant le scan.")
   ui.selText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ui.selText:SetPoint("BOTTOMLEFT", 10, 12)
   ui.selText:SetPoint("RIGHT", -10, 0)
