@@ -3,6 +3,7 @@ import gzip
 import json
 import os
 import shutil
+import ssl
 import time
 import urllib.request
 from pathlib import Path
@@ -53,10 +54,22 @@ def wow_path():
     return found
 
 
+def _ssl_context():
+    """Certificats de certifi si disponibles (le magasin Windows est parfois incomplet), sinon ceux du système."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+SSL_CTX = _ssl_context()
+
+
 def fetch(url, timeout=60):
     req = urllib.request.Request(url, headers={"User-Agent": "BZ-Terminal-Sync", "Cache-Control": "no-cache",
                                                "Accept-Encoding": "gzip"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
         body = r.read()
         return gzip.decompress(body) if r.headers.get("Content-Encoding") == "gzip" else body
 
@@ -77,7 +90,7 @@ def backup_local(log=print):
     dest = BACKUP_DIR / f"auctions-{releases[0]['tag_name'].removeprefix('sauvegarde-')}.db.gz"
     if not dest.exists():
         req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "BZ-Terminal-Sync"})
-        with urllib.request.urlopen(req, timeout=900) as r:
+        with urllib.request.urlopen(req, timeout=900, context=SSL_CTX) as r:
             data = r.read()
         if data[:2] != bytes((0x1F, 0x8B)):  # pas un fichier gzip : on ne garde pas
             raise RuntimeError("sauvegarde téléchargée invalide")
