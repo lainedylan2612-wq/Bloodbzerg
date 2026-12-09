@@ -288,7 +288,12 @@ local function dayLabel(t, withHour)
 end
 
 local function pointText(p, now)
-  return (now and "Maintenant" or dayLabel(p.t, true)) .. "   " .. money(p.min)
+  local s = (now and "Maintenant" or dayLabel(p.t, true)) .. "   " .. money(p.min)
+  if p.bu and p.bd then
+    local tag = p.min < p.bd and (GREEN .. "  sous la zone|r") or p.min > p.bu and (RED .. "  au-dessus|r") or ""
+    s = s .. tag
+  end
+  return s
 end
 
 -- réserve d'objets graphiques réutilisés d'un dessin à l'autre
@@ -331,6 +336,8 @@ local function createChart(parent, w, h)
     label:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, y)
     label:SetJustifyH("RIGHT")
     ch.ylabels[i] = label
+    ch.ylabelY = ch.ylabelY or {}
+    ch.ylabelY[i] = y
     ch.axis[#ch.axis + 1], ch.axis[#ch.axis + 2] = g, label
   end
 
@@ -350,11 +357,55 @@ local function createChart(parent, w, h)
   ch.dot:SetSize(7, 7)
   ch.dot:SetColorTexture(1, 0.8, 0.4, 1)
 
+  -- bornes de la zone normale au point survolé : prix sur l'axe + petits repères sur la courbe
+  ch.band = {}
+  for i = 1, 2 do
+    local tick = c:CreateTexture(nil, "OVERLAY")
+    tick:SetColorTexture(0.85, 0.85, 0.85, 0.9)
+    tick:SetSize(11, 1)
+    local axisTick = c:CreateTexture(nil, "OVERLAY")
+    axisTick:SetColorTexture(0.85, 0.85, 0.85, 0.9)
+    axisTick:SetSize(4, 1)
+    local label = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    label:SetJustifyH("RIGHT")
+    label:SetTextColor(0.85, 0.85, 0.85)
+    ch.band[i] = { tick = tick, axisTick = axisTick, label = label }
+  end
+  local function hideBand()
+    for _, b in ipairs(ch.band) do b.tick:Hide(); b.axisTick:Hide(); b.label:Hide() end
+    for _, l in ipairs(ch.ylabels) do l:SetAlpha(1) end
+  end
+  ch.hideBand = hideBand
+
   local function showPoint(p, now)
     ch.dot:ClearAllPoints()
     ch.dot:SetPoint("CENTER", c, "BOTTOMLEFT", ch.sx(p.t), ch.sy(p.min))
     ch.dot:Show()
     ch.info:SetText(pointText(p, now))
+    hideBand()
+    if not (p.bu and p.bd) then return end
+    local x = ch.sx(p.t)
+    local ys = { math.max(0, math.min(h, ch.sy(p.bu))), math.max(0, math.min(h, ch.sy(p.bd))) }
+    local ly = { ys[1], ys[2] }
+    if ly[1] - ly[2] < 12 then -- étiquettes trop proches : on les écarte
+      local mid = (ly[1] + ly[2]) / 2
+      ly[1], ly[2] = mid + 6, mid - 6
+    end
+    for i, b in ipairs(ch.band) do
+      b.tick:ClearAllPoints()
+      b.tick:SetPoint("CENTER", c, "BOTTOMLEFT", x, ys[i])
+      b.axisTick:ClearAllPoints()
+      b.axisTick:SetPoint("LEFT", c, "BOTTOMLEFT", 0, ys[i])
+      b.label:ClearAllPoints()
+      b.label:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, ly[i])
+      b.label:SetText(money(i == 1 and p.bu or p.bd))
+      b.tick:Show(); b.axisTick:Show(); b.label:Show()
+    end
+    -- estompe les prix fixes de l'axe qui se chevauchent avec les bornes
+    for i, l in ipairs(ch.ylabels) do
+      local y = ch.ylabelY[i]
+      l:SetAlpha((math.abs(y - ly[1]) < 12 or math.abs(y - ly[2]) < 12) and 0 or 0.6)
+    end
   end
   ch.showPoint = showPoint
 
@@ -434,6 +485,7 @@ local function renderChart(ch, pts, days, sigma)
   hidePool(ch, "lines"); hidePool(ch, "fills"); hidePool(ch, "vgrid"); hidePool(ch, "vlabels")
   ch.cursor:Hide()
   ch.dot:Hide()
+  ch.hideBand()
   local view, tmin = {}, house.ts - days * 86400
   for _, p in ipairs(pts or {}) do
     if p.t >= tmin then view[#view + 1] = p end
@@ -450,7 +502,9 @@ local function renderChart(ch, pts, days, sigma)
   end
   ch.empty:Hide()
 
-  if sigma then addBands(view, sigma) end
+  if sigma then addBands(view, sigma) else
+    for _, p in ipairs(view) do p.bu, p.bd = nil, nil end
+  end
   local lo, hi = math.huge, 0
   for _, p in ipairs(view) do
     lo, hi = math.min(lo, p.min, p.bd or p.min), math.max(hi, p.min, p.bu or p.min)
