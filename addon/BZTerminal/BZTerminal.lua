@@ -2045,7 +2045,9 @@ local function placeBuy()
   if not f then return end
   f:ClearAllPoints()
   local s = BZTerminalSnipe
+  local tab = BZTerminalSnipeTab
   if s and s:IsShown() then f:SetPoint("TOPLEFT", s, "TOPRIGHT", 4, 0)
+  elseif tab and tab:IsShown() then f:SetPoint("TOPLEFT", tab, "BOTTOMLEFT", 0, -4) -- sous le petit bouton
   elseif AuctionHouseFrame then f:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 4, 0)
   else f:SetPoint("CENTER", 400, 0) end
 end
@@ -2234,7 +2236,7 @@ local function readItem(id, key)
   return best
 end
 
-local snipeRender -- défini plus bas
+local snipeRender, snipeFold -- définis plus bas
 
 local function snipeAlert(id, r)
   local last = snipe.alerted[id]
@@ -2521,7 +2523,7 @@ local function createSnipe()
   title:SetText(TITLE .. " · snipe composants")
   local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
   close:SetPoint("TOPRIGHT", 0, 0)
-  close:SetScript("OnClick", function() f:Hide(); placeBuy() end)
+  close:SetScript("OnClick", function() snipeFold(true) end)
   ui.state = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ui.state:SetPoint("TOPLEFT", 10, -30)
   ui.count = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -2598,15 +2600,29 @@ local function createSnipe()
   snipe.ui = ui
 end
 
+-- petit bouton à droite de l'HV : déroule / replie le panneau snipe (replié à chaque ouverture de l'HV)
+function snipeFold(fold)
+  if not snipe.ui then return end
+  snipe.ui.frame:SetShown(not fold)
+  snipe.tab:SetShown(fold and true or false)
+  if fold then snipe.paused = true end -- replié : le scan s'arrête
+  placeBuy()
+  if not fold then snipeRender() end
+end
+
 local function snipeOpen()
   if initSaved().snipeOff or not getHouse() or not (AHC and AHC.SendSearchQuery) then return end
   if not snipe.ui then createSnipe() end
+  if not snipe.tab then
+    local t = button(AuctionHouseFrame or UIParent, "BZ Snipe  >>", 110, 22, function() snipeFold(false) end)
+    _G.BZTerminalSnipeTab = t
+    if AuctionHouseFrame then t:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 4, 0) else t:SetPoint("CENTER", 0, 0) end
+    snipe.tab = t
+  end
   snipe.res, snipe.targets, snipe.idx, snipe.cycleAt, snipe.round = {}, {}, 0, nil, 0
   snipe.querying, snipe.sel, snipe.want, snipe.offset = nil, nil, nil, 0
   snipe.paused, snipe.started = true, nil -- le scan ne démarre que quand tu cliques « Lancer »
-  snipe.ui.frame:Show()
-  placeBuy()
-  snipeRender()
+  snipeFold(true)
 end
 
 local buyEv = CreateFrame("Frame")
@@ -2794,6 +2810,7 @@ SlashCmdList.BZTERMINAL = function(msg)
       s.snipeOff = not s.snipeOff or nil
       if s.snipeOff then
         if BZTerminalSnipe then BZTerminalSnipe:Hide() end
+        if BZTerminalSnipeTab then BZTerminalSnipeTab:Hide() end
       elseif AuctionHouseFrame and AuctionHouseFrame:IsShown() then
         snipeOpen()
       end
