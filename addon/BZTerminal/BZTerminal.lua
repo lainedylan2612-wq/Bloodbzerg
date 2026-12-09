@@ -985,6 +985,12 @@ local PERIODS = {
   { days = 0, label = "Tout", w = 46 },
 }
 
+-- volatilité de la bande grise : e[15] (écart au niveau des 48 h) ; à défaut e[11] ; au moins ±6 %
+local function bandSigma(e)
+  local s = e and (e[15] or e[11])
+  return s and math.max(s, 30) / 1000
+end
+
 local function setTab(tab)
   main.tab = tab
   for k, b in pairs(main.tabs) do b:SetEnabled(k ~= tab) end
@@ -1101,7 +1107,7 @@ function selectItem(id, keepRecent)
   for i, b in ipairs(d.periodBtn) do b:SetEnabled(when or i ~= sel) end
   d.bWhen:SetEnabled(not when)
   d.chart.wrap:SetShown(not when)
-  if not when then renderChart(d.chart, pts, days, e and e[11] and math.max(e[11], 30) / 1000) end -- zone d'au moins ±6 %
+  if not when then renderChart(d.chart, pts, days, bandSigma(e)) end
   d.when.frame:SetShown(when)
   if when then renderWhen(d.when, id) end
   updateRows()

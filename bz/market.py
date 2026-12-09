@@ -104,9 +104,32 @@ AH_CUT = 0.95           # commission de l'HV
 DEAL_KIND = {"decrochage": 1, "baisse": 2}
 
 
+def band_sigma(pts):
+    """Volatilité « de la bande » : écart typique de chaque relevé à son niveau des 48 h précédentes
+    (médiane des tranches de 6 h). Un changement de palier ne pèse que le temps que ce niveau le rattrape,
+    au lieu de gonfler toute la semaine comme l'écart au niveau moyen des 7 jours."""
+    slots = defaultdict(list)
+    for t, m in pts:
+        slots[t // 21600].append(math.log(m))
+    smed = {k: statistics.median(v) for k, v in slots.items()}
+    res = []
+    for t, m in pts:
+        k = t // 21600
+        ref = [smed[j] for j in range(k - 8, k) if j in smed]
+        if len(ref) >= 3:
+            res.append(math.log(m) - statistics.median(ref))
+    if len(res) < 12:
+        return None
+    c = statistics.median(res)
+    return 1.4826 * statistics.median(abs(x - c) for x in res)
+
+
 def analyse(con, ah, now, current):
-    """Pour chaque objet en vente : (volatilité, référence 48 h, type d'affaire, rapport de stock sur 24 h).
-    current = {id: prix min actuel}."""
+    """Pour chaque objet en vente : (volatilité, référence 48 h, type d'affaire, rapport de stock sur 24 h,
+    volatilité de la bande). current = {id: prix min actuel}.
+    La volatilité « 7 jours » (écart au niveau de la semaine) sert aux affaires et aux refuges : elle est
+    prudente après un changement de palier (testé : meilleures affaires). La bande grise de la courbe utilise
+    band_sigma, qui ne s'emballe pas quand le prix change durablement de niveau."""
     mins, qty = defaultdict(list), defaultdict(list)
     for iid, ts, mn, q in con.execute(
             """SELECT item_id, ts, min_unit, qty FROM item_stats
@@ -147,5 +170,7 @@ def analyse(con, ah, now, current):
             old = [v for t, v in q if now - 27 * 3600 <= t <= now - 21 * 3600]
             if old and statistics.median(old) >= 10:
                 ratio = q_now / statistics.median(old)
-        out[iid] = (max(0.005, sigma_raw), ref48, kind, ratio)  # volatilité réelle (affichage, refuges)
+        bs = band_sigma(pts)
+        out[iid] = (max(0.005, sigma_raw), ref48, kind, ratio,  # volatilité réelle (refuges)
+                    max(0.005, bs) if bs is not None else None)
     return out

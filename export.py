@@ -224,12 +224,14 @@ def write_lua(path: Path, houses, names=None):
             lq = liq.get(r["id"])
             # liquidité : note, ventes/jour x10, % de tranches de 6 h avec vente, stock moyen
             vals += [lq[0], round(lq[1] * 10), round(lq[2] * 100), round(lq[3])] if lq else [None] * 4
-            # analyse : volatilité x1000, référence 48 h, affaire (1 décrochage, 2 baisse), stock vs 24 h x100
+            # analyse : volatilité x1000, référence 48 h, affaire (1 décrochage, 2 baisse), stock vs 24 h x100,
+            # volatilité de la bande grise x1000
             an = board.get("ana", {}).get(r["id"])
             if an:
-                sigma, ref48, kind, ratio = an
+                sigma, ref48, kind, ratio, bsig = an
                 vals += [round(sigma * 1000), round(ref48) if ref48 else None, kind or None,
-                         round(ratio * 100) if ratio and ratio >= 2 else None]
+                         round(ratio * 100) if ratio and ratio >= 2 else None,
+                         round(bsig * 1000) if bsig else None]
             while vals and vals[-1] is None:  # pas de « nil » inutiles en fin de liste
                 vals.pop()
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")
