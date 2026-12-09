@@ -288,7 +288,7 @@ local function dayLabel(t, withHour)
 end
 
 local function pointText(p, now)
-  local s = (now and "Maintenant" or dayLabel(p.t, true)) .. "   " .. money(p.min)
+  local s = now and "Maintenant" or dayLabel(p.t, true)
   if p.bu and p.bd then
     local tag = p.min < p.bd and (GREEN .. "  sous la zone|r") or p.min > p.bu and (RED .. "  au-dessus|r") or ""
     s = s .. tag
@@ -371,8 +371,15 @@ local function createChart(parent, w, h)
     label:SetTextColor(0.85, 0.85, 0.85)
     ch.band[i] = { tick = tick, axisTick = axisTick, label = label }
   end
+  ch.price = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  ch.price:SetJustifyH("RIGHT")
+  ch.price:SetTextColor(unpack(C_MIN))
+  ch.priceTick = c:CreateTexture(nil, "OVERLAY")
+  ch.priceTick:SetColorTexture(unpack(C_MIN))
+  ch.priceTick:SetSize(6, 2)
   local function hideBand()
     for _, b in ipairs(ch.band) do b.tick:Hide(); b.axisTick:Hide(); b.label:Hide() end
+    ch.price:Hide(); ch.priceTick:Hide()
     for _, l in ipairs(ch.ylabels) do l:SetAlpha(1) end
   end
   ch.hideBand = hideBand
@@ -383,28 +390,48 @@ local function createChart(parent, w, h)
     ch.dot:Show()
     ch.info:SetText(pointText(p, now))
     hideBand()
-    if not (p.bu and p.bd) then return end
+    local clamp = function(v) return math.max(0, math.min(h, v)) end
+    -- étiquettes de l'axe : prix de la courbe (orange) + bornes de la zone (blanc)
+    local marks = { { y = clamp(ch.sy(p.min)), text = money(p.min), price = true } }
+    if p.bu and p.bd then
+      marks[2] = { y = clamp(ch.sy(p.bu)), text = money(p.bu), band = ch.band[1] }
+      marks[3] = { y = clamp(ch.sy(p.bd)), text = money(p.bd), band = ch.band[2] }
+    end
+    -- écarte les étiquettes trop proches (12 px minimum), de haut en bas
+    table.sort(marks, function(m1, m2) return m1.y > m2.y end)
+    for k, m in ipairs(marks) do
+      m.ly = m.y
+      if k > 1 and marks[k - 1].ly - m.ly < 12 then m.ly = marks[k - 1].ly - 12 end
+    end
     local x = ch.sx(p.t)
-    local ys = { math.max(0, math.min(h, ch.sy(p.bu))), math.max(0, math.min(h, ch.sy(p.bd))) }
-    local ly = { ys[1], ys[2] }
-    if ly[1] - ly[2] < 12 then -- étiquettes trop proches : on les écarte
-      local mid = (ly[1] + ly[2]) / 2
-      ly[1], ly[2] = mid + 6, mid - 6
+    for _, m in ipairs(marks) do
+      if m.price then
+        ch.priceTick:ClearAllPoints()
+        ch.priceTick:SetPoint("LEFT", c, "BOTTOMLEFT", 0, m.y)
+        ch.priceTick:Show()
+        ch.price:ClearAllPoints()
+        ch.price:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, m.ly)
+        ch.price:SetText(m.text)
+        ch.price:Show()
+      else
+        local b = m.band
+        b.tick:ClearAllPoints()
+        b.tick:SetPoint("CENTER", c, "BOTTOMLEFT", x, m.y)
+        b.axisTick:ClearAllPoints()
+        b.axisTick:SetPoint("LEFT", c, "BOTTOMLEFT", 0, m.y)
+        b.label:ClearAllPoints()
+        b.label:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, m.ly)
+        b.label:SetText(m.text)
+        b.tick:Show(); b.axisTick:Show(); b.label:Show()
+      end
     end
-    for i, b in ipairs(ch.band) do
-      b.tick:ClearAllPoints()
-      b.tick:SetPoint("CENTER", c, "BOTTOMLEFT", x, ys[i])
-      b.axisTick:ClearAllPoints()
-      b.axisTick:SetPoint("LEFT", c, "BOTTOMLEFT", 0, ys[i])
-      b.label:ClearAllPoints()
-      b.label:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, ly[i])
-      b.label:SetText(money(i == 1 and p.bu or p.bd))
-      b.tick:Show(); b.axisTick:Show(); b.label:Show()
-    end
-    -- estompe les prix fixes de l'axe qui se chevauchent avec les bornes
+    -- estompe les prix fixes de l'axe qui chevauchent ces étiquettes
     for i, l in ipairs(ch.ylabels) do
-      local y = ch.ylabelY[i]
-      l:SetAlpha((math.abs(y - ly[1]) < 12 or math.abs(y - ly[2]) < 12) and 0 or 0.6)
+      local hide = false
+      for _, m in ipairs(marks) do
+        if math.abs(ch.ylabelY[i] - m.ly) < 12 then hide = true end
+      end
+      l:SetAlpha(hide and 0 or 0.6)
     end
   end
   ch.showPoint = showPoint
