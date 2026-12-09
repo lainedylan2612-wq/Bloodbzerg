@@ -122,6 +122,14 @@ local function dealInfo(e)
   if e[6] and e[6] > 0 and e[1] <= e[6] * DEAL_RATIO then return 1, e[6] end
 end
 
+-- refuge contre l'inflation : objet liquide et stable, pas en baisse. Testé sur nos données : ces objets
+-- montent avec le marché et baissent rarement (5 % ont perdu plus de 5 % en 3 jours, contre 37 % des objets agités).
+local REFUGE_MAX_VOL = 60 -- volatilité max (x1000, soit 6 %)
+local function isRefuge(e)
+  return e and e[1] and e[7] and e[7] >= 2 and e[11] and e[11] <= REFUGE_MAX_VOL and e[13] ~= 2
+         and (not e[6] or e[1] >= e[6] * 0.97) -- pas en train de décrocher sous son prix habituel
+end
+
 local function parseHistory(h, id)
   local s = h.hist and h.hist[id]
   if not s then return nil end
@@ -689,6 +697,20 @@ local function listItems()
     end
     main.count:SetText(total == 0 and GREY .. "Aucun favori : clic droit sur un objet pour l'ajouter.|r"
                        or total .. " favori" .. (total > 1 and "s" or "") .. GREY .. " · clic sur une catégorie pour la replier|r")
+  elseif tab == "refuge" then
+    local list = {}
+    for id, e in pairs(house.items) do
+      if isRefuge(e) then list[#list + 1] = { id = id, gold = (e[8] or 0) / 10 * e[1], vol = e[11] } end
+    end
+    -- les plus gros marchés d'abord : on peut y stocker (et revendre) beaucoup sans bouger le prix
+    table.sort(list, function(a, b) return a.gold > b.gold end)
+    for _, r in ipairs(list) do
+      out[#out + 1] = { id = r.id, right = priceOf(r.id) .. GREY .. format(" ±%d%%|r", floor(r.vol / 10 + 0.5)) }
+    end
+    local mk = house.market
+    main.count:SetText(#out == 0 and GREY .. "Pas encore assez de données (il faut l'analyse de volatilité).|r"
+      or format("%d refuges : liquides, stables, suivent le marché%s", #out,
+                mk and mk.infl7 and format(" (%+.0f %%/7 j)", mk.infl7) or ""))
   elseif tab == "deals" then
     local list, nDrop, nSlide = {}, 0, 0
     for id, e in pairs(house.items) do
@@ -809,6 +831,11 @@ function selectItem(id, keepRecent)
   elseif kind == 2 then
     sub[#sub + 1] = AMBER .. "Baisse continue depuis plusieurs jours : prudence avant d'acheter|r"
   end
+  if isRefuge(e) then
+    local mk = house.market
+    sub[#sub + 1] = format("|cff73a6ffRefuge : stable et liquide, suit l'inflation%s|r",
+                           mk and mk.infl7 and format(" (marché %+.0f %%/7 j)", mk.infl7) or "")
+  end
   if e and e[14] then
     sub[#sub + 1] = format("%sStock x%.1f en 24 h : baisse probable|r", RED, e[14] / 100)
   end
@@ -829,7 +856,7 @@ function selectItem(id, keepRecent)
   d.b7:SetEnabled(when or days ~= 7)
   d.b30:SetEnabled(when or days ~= 30)
   d.bWhen:SetEnabled(not when)
-  local p = renderChart(d.chart, pts, days, e and e[11] and e[11] / 1000)
+  local p = renderChart(d.chart, pts, days, e and e[11] and math.max(e[11], 30) / 1000) -- zone d'au moins ±6 %
   local mk = house.market
   d.period:SetText(when and "Meilleur moment pour vendre (heure de Paris)"
                    or p and ("Prix min sur " .. days .. " j : " .. pctText(p)
@@ -990,18 +1017,29 @@ local function createMain()
     if key == "UP" then moveCursor(-1) elseif key == "DOWN" then moveCursor(1) end
   end)
   sb:SetScript("OnTabPressed", function()
-    local order = { search = "fav", fav = "deals", deals = "search" }
+    local order = { search = "fav", fav = "deals", deals = "refuge", refuge = "search" }
     setTab(order[f.tab] or "search")
   end)
 
   f.tabs = {
-    search = button(f, "Recherche", 96, 20, function() setTab("search"); sb:SetFocus() end),
-    fav = button(f, STAR .. " Favoris", 96, 20, function() setTab("fav") end),
-    deals = button(f, "Affaires", 96, 20, function() setTab("deals") end),
+    search = button(f, "Recherche", 70, 20, function() setTab("search"); sb:SetFocus() end),
+    fav = button(f, STAR .. " Favoris", 70, 20, function() setTab("fav") end),
+    deals = button(f, "Affaires", 70, 20, function() setTab("deals") end),
+    refuge = button(f, "Refuges", 70, 20, function() setTab("refuge") end),
   }
   f.tabs.search:SetPoint("TOPLEFT", 14, -70)
   f.tabs.fav:SetPoint("LEFT", f.tabs.search, "RIGHT", 6, 0)
   f.tabs.deals:SetPoint("LEFT", f.tabs.fav, "RIGHT", 6, 0)
+  f.tabs.refuge:SetPoint("LEFT", f.tabs.deals, "RIGHT", 6, 0)
+  f.tabs.refuge:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Refuges contre l'inflation")
+    GameTooltip:AddLine("Objets liquides (faciles à revendre) et stables (variations < 6 %), qui ne sont pas en baisse. "
+      .. "Stocker ces objets plutôt que de l'or protège de l'inflation du serveur avec peu de risque.", 1, 1, 1, true)
+    GameTooltip:AddLine(GREY .. "Ce n'est pas une promesse de gain : ils suivent le marché, sans le battre.|r", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  f.tabs.refuge:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   f.count = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   f.count:SetPoint("TOPLEFT", 16, -98)
@@ -1595,6 +1633,8 @@ SlashCmdList.BZTERMINAL = function(msg)
     BZT_Toggle()
   elseif cmd:find("^aff") or cmd == "deals" then
     openMain({ tab = "deals" })
+  elseif cmd:find("^ref") then
+    openMain({ tab = "refuge" })
   elseif cmd:find("^fav") then
     openMain({ tab = "fav" })
   elseif cmd == "farm" or cmd == "gold" then

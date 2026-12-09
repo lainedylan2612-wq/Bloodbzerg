@@ -120,7 +120,8 @@ def analyse(con, ah, now, current):
             continue
         logs = [math.log(m) for _, m in pts]
         med = statistics.median(logs)
-        sigma = max(SIGMA_FLOOR, 1.4826 * statistics.median(abs(x - med) for x in logs))  # écart type robuste
+        sigma_raw = 1.4826 * statistics.median(abs(x - med) for x in logs)  # écart type robuste
+        sigma = max(SIGMA_FLOOR, sigma_raw)
         ref7 = math.exp(med)
         last48 = [m for t, m in pts if t > now - 48 * 3600 and t < now]
         ref48 = statistics.median(last48) if len(last48) >= 6 else None
@@ -146,5 +147,5 @@ def analyse(con, ah, now, current):
             old = [v for t, v in q if now - 27 * 3600 <= t <= now - 21 * 3600]
             if old and statistics.median(old) >= 10:
                 ratio = q_now / statistics.median(old)
-        out[iid] = (sigma, ref48, kind, ratio)
+        out[iid] = (max(0.005, sigma_raw), ref48, kind, ratio)  # volatilité réelle (affichage, refuges)
     return out
