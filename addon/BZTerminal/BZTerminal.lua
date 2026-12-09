@@ -183,7 +183,8 @@ local function initSaved()
     saved.fav = saved.fav or {}
     saved.recent = saved.recent or {}
     saved.days = saved.days or 7
-    saved.favClosed = saved.favClosed or {} -- catégories de favoris repliées
+    saved.favClosed = saved.favClosed or {}   -- catégories de favoris repliées
+    saved.dealClosed = saved.dealClosed or {} -- catégories d'affaires repliées
   end
   return saved
 end
@@ -841,6 +842,26 @@ local function classOf(id)
   return CLASS_NAME[cls] and cls or 15 -- inconnu -> Divers
 end
 
+-- lignes regroupées par type d'objet : un titre repliable par catégorie, puis ses lignes (ordre conservé)
+local function addGrouped(out, rows, closed)
+  local groups = {}
+  for _, r in ipairs(rows) do
+    local c = classOf(r.id)
+    groups[c] = groups[c] or {}
+    table.insert(groups[c], r)
+  end
+  for _, c in ipairs(CLASS_ORDER) do
+    local g = groups[c]
+    if g then
+      out[#out + 1] = { header = c, text = format("%s%s %s|r %s(%d)|r", AMBER, closed[c] and "+" or "-",
+                                                 CLASS_NAME[c], GREY, #g) }
+      if not closed[c] then
+        for _, r in ipairs(g) do out[#out + 1] = r end
+      end
+    end
+  end
+end
+
 -- contenu de la liste selon l'onglet : { {id=, right=texte de droite} ou {header=classe, text=}, ... }
 local function listItems()
   local tab, out = main.tab, {}
@@ -849,25 +870,13 @@ local function listItems()
     return e and e[1] and money(e[1]) or GREY .. "pas en vente|r"
   end
   if tab == "fav" then
-    local groups, total = {}, 0
-    for id in pairs(initSaved().fav) do
-      local c = classOf(id)
-      groups[c] = groups[c] or {}
-      table.insert(groups[c], id)
-      total = total + 1
-    end
-    local closed = initSaved().favClosed
-    for _, c in ipairs(CLASS_ORDER) do
-      local ids = groups[c]
-      if ids then
-        table.sort(ids, function(a, b) return norm((nameOf(a))) < norm((nameOf(b))) end)
-        out[#out + 1] = { header = c, text = format("%s%s %s|r %s(%d)|r", AMBER, closed[c] and "+" or "-",
-                                                   CLASS_NAME[c], GREY, #ids) }
-        if not closed[c] then
-          for _, id in ipairs(ids) do out[#out + 1] = { id = id, right = priceOf(id) } end
-        end
-      end
-    end
+    local ids = {}
+    for id in pairs(initSaved().fav) do ids[#ids + 1] = id end
+    local total = #ids
+    table.sort(ids, function(a, b) return norm((nameOf(a))) < norm((nameOf(b))) end)
+    local rows = {}
+    for _, id in ipairs(ids) do rows[#rows + 1] = { id = id, right = priceOf(id) } end
+    addGrouped(out, rows, initSaved().favClosed)
     main.count:SetText(total == 0 and GREY .. "Aucun favori : clic droit sur un objet pour l'ajouter.|r"
                        or total .. " favori" .. (total > 1 and "s" or "") .. GREY .. " · clic sur une catégorie pour la replier|r")
   elseif tab == "refuge" then
@@ -898,11 +907,13 @@ local function listItems()
       if a.kind ~= b.kind then return a.kind < b.kind end
       return a.gain > b.gain
     end)
+    local rows = {}
     for _, d in ipairs(list) do
       local tag = d.kind == 1 and format("%s-%d%%|r", GREEN, floor(d.pct + 0.5)) or AMBER .. "baisse|r"
-      out[#out + 1] = { id = d.id, right = priceOf(d.id) .. " " .. tag }
+      rows[#rows + 1] = { id = d.id, right = priceOf(d.id) .. " " .. tag }
     end
-    main.count:SetText(#out == 0 and GREY .. "Pas d'affaire repérée pour l'instant.|r"
+    addGrouped(out, rows, initSaved().dealClosed) -- par type, dans chaque type : décrochages puis baisses
+    main.count:SetText(#list == 0 and GREY .. "Pas d'affaire repérée pour l'instant.|r"
                        or format("%s%d décrochage%s|r · %s%d en baisse continue|r", GREEN, nDrop, nDrop > 1 and "s" or "",
                                  AMBER, nSlide))
   else
@@ -1125,7 +1136,7 @@ local function sendLink(id)
 end
 
 local function toggleGroup(c)
-  local closed = initSaved().favClosed
+  local closed = main.tab == "deals" and initSaved().dealClosed or initSaved().favClosed
   closed[c] = not closed[c] or nil
   refreshList(true)
 end
