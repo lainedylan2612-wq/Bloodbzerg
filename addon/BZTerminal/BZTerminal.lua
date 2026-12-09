@@ -843,15 +843,19 @@ local function classOf(id)
   return CLASS_NAME[cls] and cls or 15 -- inconnu -> Divers
 end
 
--- lignes regroupées par type d'objet : un titre repliable par catégorie, puis ses lignes (ordre conservé)
-local function addGrouped(out, rows, closed)
-  local groups = {}
+-- lignes regroupées par type d'objet : un titre repliable par catégorie, puis ses lignes (ordre conservé).
+-- byRank : catégories dans l'ordre de leur meilleur résultat (recherche) au lieu de l'ordre fixe
+local function addGrouped(out, rows, closed, byRank)
+  local groups, order = {}, {}
   for _, r in ipairs(rows) do
     local c = classOf(r.id)
-    groups[c] = groups[c] or {}
+    if not groups[c] then
+      groups[c] = {}
+      order[#order + 1] = c
+    end
     table.insert(groups[c], r)
   end
-  for _, c in ipairs(CLASS_ORDER) do
+  for _, c in ipairs(byRank and order or CLASS_ORDER) do
     local g = groups[c]
     if g then
       out[#out + 1] = { header = c, text = format("%s%s %s|r %s(%d)|r", AMBER, closed[c] and "+" or "-",
@@ -922,9 +926,11 @@ local function listItems()
   else
     local text = main.search:GetText() or ""
     if text:find("%S") then
-      for _, r in ipairs(search(text)) do out[#out + 1] = { id = r.id, right = priceOf(r.id) } end
-      main.count:SetText(#out == 0 and GREY .. "Aucun objet trouvé.|r"
-                         or #out .. " résultat" .. (#out > 1 and "s" or ""))
+      local rows = {}
+      for _, r in ipairs(search(text)) do rows[#rows + 1] = { id = r.id, right = priceOf(r.id) } end
+      addGrouped(out, rows, main.searchClosed, true) -- catégorie du meilleur résultat en premier
+      main.count:SetText(#rows == 0 and GREY .. "Aucun objet trouvé.|r"
+                         or #rows .. " résultat" .. (#rows > 1 and "s" or ""))
     else
       for _, id in ipairs(initSaved().recent) do out[#out + 1] = { id = id, right = priceOf(id) } end
       main.count:SetText(#out == 0 and GREY .. "Tape le nom d'un objet (même partiel, sans accents).|r"
@@ -970,7 +976,13 @@ end
 
 function refreshList(keepOffset)
   main.list = listItems()
-  if not keepOffset then main.offset, main.cursor = 0, 1 end
+  if not keepOffset then
+    main.offset, main.cursor = 0, 1
+    -- curseur sur le premier objet (pas sur un titre de catégorie) : Entrée ouvre le meilleur résultat
+    for i, it in ipairs(main.list) do
+      if not it.header then main.cursor = i; break end
+    end
+  end
   main.offset = math.max(0, math.min(main.offset, #main.list - ROWS))
   main.cursor = math.max(1, math.min(main.cursor, #main.list))
   updateRows()
@@ -1146,7 +1158,8 @@ end
 
 local function toggleGroup(c)
   local s = initSaved()
-  local closed = main.tab == "deals" and s.dealClosed or main.tab == "refuge" and s.refClosed or s.favClosed
+  local closed = main.tab == "deals" and s.dealClosed or main.tab == "refuge" and s.refClosed
+                 or main.tab == "search" and main.searchClosed or s.favClosed
   closed[c] = not closed[c] or nil
   refreshList(true)
 end
@@ -1247,6 +1260,7 @@ local function createMain()
   ph:SetText("Rechercher un objet...")
   sb:SetScript("OnTextChanged", function(self)
     ph:SetShown(self:GetText() == "")
+    f.searchClosed = {} -- nouvelle recherche : tout déplié
     if f.tab ~= "search" then
       f.tab = "search"
       for k, b in pairs(f.tabs) do b:SetEnabled(k ~= "search") end
@@ -1496,7 +1510,7 @@ local function createMain()
   d.when = createWhen(B, RW, H - 50 - 138)
   d.when.frame:SetPoint("TOPLEFT", 0, -138)
 
-  f.tab, f.offset, f.cursor, f.list = "search", 0, 1, {}
+  f.tab, f.offset, f.cursor, f.list, f.searchClosed = "search", 0, 1, {}, {}
   for k, b in pairs(f.tabs) do b:SetEnabled(k ~= "search") end
   f:SetScript("OnShow", function()
     local mk = house.market
