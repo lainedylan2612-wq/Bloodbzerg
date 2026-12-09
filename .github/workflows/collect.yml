@@ -43,8 +43,11 @@ jobs:
           python-version: "3.12"
 
       - name: Récupérer la base depuis la branche data
-        # Si la branche data existe mais ne peut pas être lue, on ARRÊTE tout :
-        # repartir d'une base vide écraserait l'historique (incident du 02/12).
+        # Si la branche data ne peut pas être téléchargée, on ARRÊTE tout : repartir d'une base vide
+        # écraserait l'historique (incident du 02/12). Si elle est téléchargée mais abîmée,
+        # on repart de la dernière sauvegarde quotidienne (Release « sauvegarde-AAAA-MM-JJ »).
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p data
           set +e
@@ -55,16 +58,30 @@ jobs:
             echo "Pas encore de branche data : première collecte."
             exit 0
           fi
+          check() { python -c "import sqlite3,sys; c=sqlite3.connect('data/auctions.db'); n=c.execute('select count(*) from snapshots').fetchone()[0]; print(n, 'scans'); sys.exit(n == 0)"; }
+          corrupt=0
           for i in 1 2 3 4 5; do
-            if git fetch --depth=1 origin data && git show FETCH_HEAD:auctions.db.gz | gunzip > data/auctions.db \
-               && python -c "import sqlite3,sys; c=sqlite3.connect('data/auctions.db'); n=c.execute('select count(*) from snapshots').fetchone()[0]; print(n, 'scans'); sys.exit(n == 0)"; then
-              ls -lh data/auctions.db
-              exit 0
+            if git fetch --depth=1 origin data; then
+              if git show FETCH_HEAD:auctions.db.gz | gunzip > data/auctions.db && check; then
+                ls -lh data/auctions.db
+                exit 0
+              fi
+              corrupt=1  # le contenu d'un commit ne change pas : inutile de réessayer
+              break
             fi
-            echo "Lecture de la branche data échouée (essai $i), nouvel essai dans 20 s"
+            echo "Téléchargement de la branche data échoué (essai $i), nouvel essai dans 20 s"
             sleep 20
           done
-          echo "::error::Impossible de lire la base sur la branche data : arrêt pour ne pas écraser l'historique."
+          if [ "$corrupt" = "1" ]; then
+            echo "Base de la branche data abîmée : restauration depuis la dernière sauvegarde."
+            tag=$(gh release list --limit 200 --json tagName -q '.[].tagName' | { grep '^sauvegarde-' || true; } | sort -r | head -1)
+            if [ -n "$tag" ] && gh release download "$tag" --pattern auctions.db.gz --dir "$RUNNER_TEMP/restore" \
+               && gunzip -c "$RUNNER_TEMP/restore/auctions.db.gz" > data/auctions.db && check; then
+              echo "::warning::Base restaurée depuis la sauvegarde $tag (les données plus récentes sont perdues)."
+              exit 0
+            fi
+          fi
+          echo "::error::Impossible de lire la base : arrêt pour ne pas écraser l'historique."
           exit 1
 
       - name: Collecte, compaction, export
@@ -93,6 +110,24 @@ jobs:
           git commit -q -m "Données HV $(date -u +'%Y-%m-%d %H:%M') UTC"
           # historique écrasé à chaque fois : la branche ne grossit pas
           git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
+
+      - name: Sauvegarde quotidienne (Release GitHub)
+        # une copie complète de la base par jour, gardée 14 jours ; ne compte pas dans la limite de 95 Mo
+        if: steps.run.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="sauvegarde-$(date -u +%Y-%m-%d)"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Sauvegarde du jour déjà faite ($tag)."
+            exit 0
+          fi
+          gh release create "$tag" "$RUNNER_TEMP/data-branch/auctions.db.gz" --latest=false \
+            --title "Sauvegarde de la base du $(date -u +%d/%m/%Y)" \
+            --notes "Copie automatique de la base complète (auctions.db.gz). Restaurée automatiquement si la branche data est abîmée."
+          echo "Sauvegarde $tag créée."
+          gh release list --limit 200 --json tagName -q '.[].tagName' | { grep '^sauvegarde-' || true; } | sort -r | tail -n +15 \
+            | while read -r old; do gh release delete "$old" --yes --cleanup-tag && echo "Ancienne sauvegarde supprimée : $old"; done
 
       - name: Préparer le site
         if: steps.run.outputs.changed == 'true'
