@@ -9,6 +9,7 @@ import time
 from bz.api import BlizzardAPI, ROOT
 from bz.db import compact, connect
 from bz.profile import update_profiles
+from bz.market import update_market
 from collect import Source, collect_once, log
 import export
 
@@ -31,6 +32,7 @@ def main():
         # avant la compaction : le profil horaire a besoin du détail heure par heure
         for key in (src.key(ah) for ah in src.houses):
             update_profiles(con, key, log)
+            update_market(con, key, log)
         removed = compact(con, keep_hourly_days=int(os.environ.get("BZ_KEEP_HOURLY_DAYS", "14")))
         if removed:
             log(f"Compaction : {removed} points horaires anciens regroupés par jour")

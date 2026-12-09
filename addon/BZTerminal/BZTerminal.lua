@@ -108,9 +108,18 @@ local function liquid(e) -- l'objet se revend-il ? (repli sur les ventes 24 h si
   return e[4] and e[4] > 0
 end
 
-local function dealRatio(e)
-  local mn, ref = e[1], e[6]
-  if mn and ref and ref > 0 and liquid(e) and mn <= ref * DEAL_RATIO then return mn / ref end
+local AH_CUT = 0.95 -- commission de l'HV
+
+-- affaire : 1 = décrochage (chute récente anormale vs sa volatilité), 2 = baisse continue, nil = rien.
+-- Renvoie aussi le prix de référence (prix normal récent) pour calculer le gain.
+-- Données anciennes sans analyse : repli sur l'ancienne règle (prix min < 70 % du prix habituel).
+local function dealInfo(e)
+  if not (e and e[1] and liquid(e)) then return nil end
+  if e[11] then -- analyse présente (volatilité exportée)
+    if e[13] == 1 or e[13] == 2 then return e[13], e[12] or e[6] end
+    return nil
+  end
+  if e[6] and e[6] > 0 and e[1] <= e[6] * DEAL_RATIO then return 1, e[6] end
 end
 
 local function parseHistory(h, id)
@@ -263,6 +272,7 @@ end
 -- ===================================================================== courbe
 
 local C_MIN, C_MED = { 1, 0.63, 0.16, 1 }, { 0.45, 0.65, 1, 0.9 }
+local C_BAND = { 0.75, 0.75, 0.75, 0.3 } -- zone normale
 
 local function pointText(p)
   return format("%s   %smin|r %s   |cff73a6ffméd.|r %s", date("%d/%m %Hh", p.t), AMBER, money(p.min), money(p.med))
@@ -337,7 +347,7 @@ local function createChart(parent, w, h)
 
   local legend = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   legend:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 5)
-  legend:SetText(AMBER .. "—|r Prix min   |cff73a6ff—|r Médiane")
+  legend:SetText(AMBER .. "—|r Prix min   |cff73a6ff—|r Médiane   |cffaaaaaa—|r Zone normale")
   ch.info = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ch.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
   ch.empty = c:CreateFontString(nil, "OVERLAY", "GameFontDisable")
@@ -371,7 +381,21 @@ local function createChart(parent, w, h)
 end
 
 -- dessine les points des `days` derniers jours ; renvoie la variation du prix min sur la période
-local function renderChart(ch, pts, days)
+-- zone normale (bandes de volatilité) : médiane glissante sur 48 h du prix min, ± 2 écarts types
+local function addBands(view, sigma)
+  for i, p in ipairs(view) do
+    local w = {}
+    for j = i, 1, -1 do
+      if view[j].t < p.t - 48 * 3600 then break end
+      w[#w + 1] = view[j].min
+    end
+    table.sort(w)
+    local c = #w % 2 == 1 and w[(#w + 1) / 2] or (w[#w / 2] + w[#w / 2 + 1]) / 2
+    p.bu, p.bd = c * math.exp(2 * sigma), c * math.exp(-2 * sigma)
+  end
+end
+
+local function renderChart(ch, pts, days, sigma)
   for _, l in ipairs(ch.lines) do l:Hide() end
   ch.cursor:Hide()
   local view, tmin = {}, house.ts - days * 86400
@@ -390,9 +414,10 @@ local function renderChart(ch, pts, days)
   end
   ch.empty:Hide()
 
+  if sigma then addBands(view, sigma) end
   local lo, hi = math.huge, 0
   for _, p in ipairs(view) do
-    lo, hi = math.min(lo, p.min, p.med), math.max(hi, p.min, p.med)
+    lo, hi = math.min(lo, p.min, p.med, p.bd or p.min), math.max(hi, p.min, p.med, p.bu or p.min)
   end
   local pad = (hi - lo) * 0.08
   if pad == 0 then pad = math.max(1, hi * 0.1) end
@@ -407,7 +432,12 @@ local function renderChart(ch, pts, days)
   for i, label in ipairs(ch.xlabels) do
     label:SetText(date(days <= 7 and "%d/%m %Hh" or "%d/%m", t0 + (t1 - t0) * (i - 1) / 2))
   end
-  local n = drawSeries(ch, view, "med", C_MED, 0)
+  local n = 0
+  if sigma then
+    n = drawSeries(ch, view, "bu", C_BAND, n)
+    n = drawSeries(ch, view, "bd", C_BAND, n)
+  end
+  n = drawSeries(ch, view, "med", C_MED, n)
   drawSeries(ch, view, "min", C_MIN, n)
   ch.info:SetText(pointText(view[#view]))
   return (view[#view].min / view[1].min - 1) * 100
@@ -660,18 +690,26 @@ local function listItems()
     main.count:SetText(total == 0 and GREY .. "Aucun favori : clic droit sur un objet pour l'ajouter.|r"
                        or total .. " favori" .. (total > 1 and "s" or "") .. GREY .. " · clic sur une catégorie pour la replier|r")
   elseif tab == "deals" then
-    local list = {}
+    local list, nDrop, nSlide = {}, 0, 0
     for id, e in pairs(house.items) do
-      local r = dealRatio(e)
-      if r then list[#list + 1] = { id = id, r = r, gain = e[6] - e[1] } end
+      local kind, ref = dealInfo(e)
+      if kind then
+        list[#list + 1] = { id = id, kind = kind, gain = ref * AH_CUT - e[1], pct = (1 - e[1] / ref) * 100 }
+        if kind == 1 then nDrop = nDrop + 1 else nSlide = nSlide + 1 end
+      end
     end
-    -- les plus gros gains par unité d'abord (sinon les objets à 1 pc à -99 % noient tout)
-    table.sort(list, function(a, b) return a.gain > b.gain end)
+    -- décrochages d'abord, puis baisses ; chacun par gain net par unité (après commission)
+    table.sort(list, function(a, b)
+      if a.kind ~= b.kind then return a.kind < b.kind end
+      return a.gain > b.gain
+    end)
     for _, d in ipairs(list) do
-      out[#out + 1] = { id = d.id, right = format("%s %s-%d%%|r", priceOf(d.id), GREEN, floor((1 - d.r) * 100 + 0.5)) }
+      local tag = d.kind == 1 and format("%s-%d%%|r", GREEN, floor(d.pct + 0.5)) or AMBER .. "baisse|r"
+      out[#out + 1] = { id = d.id, right = priceOf(d.id) .. " " .. tag }
     end
     main.count:SetText(#out == 0 and GREY .. "Pas d'affaire repérée pour l'instant.|r"
-                       or #out .. " affaire" .. (#out > 1 and "s" or "") .. " (prix min < 70 % du prix habituel)")
+                       or format("%s%d décrochage%s|r · %s%d en baisse continue|r", GREEN, nDrop, nDrop > 1 and "s" or "",
+                                 AMBER, nSlide))
   else
     local text = main.search:GetText() or ""
     if text:find("%S") then
@@ -764,8 +802,16 @@ function selectItem(id, keepRecent)
   local sub = {}
   local c24 = change24(e)
   if c24 then sub[#sub + 1] = "Prix min sur 24 h : " .. pctText(c24) end
-  local r = e and dealRatio(e)
-  if r then sub[#sub + 1] = format("%sAffaire : %d %% sous le prix habituel|r", GREEN, floor((1 - r) * 100 + 0.5)) end
+  local kind, ref = dealInfo(e)
+  if kind == 1 then
+    sub[#sub + 1] = format("%sDécrochage : %d %% sous son prix normal, gain ~%s/u après commission|r", GREEN,
+                           floor((1 - e[1] / ref) * 100 + 0.5), money(ref * AH_CUT - e[1]))
+  elseif kind == 2 then
+    sub[#sub + 1] = AMBER .. "Baisse continue depuis plusieurs jours : prudence avant d'acheter|r"
+  end
+  if e and e[14] then
+    sub[#sub + 1] = format("%sStock x%.1f en 24 h : baisse probable|r", RED, e[14] / 100)
+  end
   if not (e and e[1]) then sub[#sub + 1] = GREY .. "Aucune enchère en ce moment.|r" end
   d.sub:SetText(table.concat(sub, "   ·   "))
 
@@ -783,9 +829,12 @@ function selectItem(id, keepRecent)
   d.b7:SetEnabled(when or days ~= 7)
   d.b30:SetEnabled(when or days ~= 30)
   d.bWhen:SetEnabled(not when)
-  local p = renderChart(d.chart, pts, days)
+  local p = renderChart(d.chart, pts, days, e and e[11] and e[11] / 1000)
+  local mk = house.market
   d.period:SetText(when and "Meilleur moment pour vendre (heure de Paris)"
-                   or p and ("Prix min sur " .. days .. " j : " .. pctText(p)) or "")
+                   or p and ("Prix min sur " .. days .. " j : " .. pctText(p)
+                             .. (days == 7 and mk and mk.infl7 and (GREY .. "  (marché " .. format("%+.0f %%", mk.infl7) .. ")|r") or ""))
+                   or "")
   d.when.frame:SetShown(when)
   if when then renderWhen(d.when, id) end
   updateRows()
@@ -892,6 +941,25 @@ local function createMain()
   title:SetText(AMBER .. "BZ TERMINAL|r")
   f.fresh = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   f.fresh:SetPoint("LEFT", title, "RIGHT", 12, -1)
+  -- survol de l'en-tête : détail de l'indice du marché (inflation)
+  local mkHover = CreateFrame("Frame", nil, f)
+  mkHover:SetAllPoints(f.fresh)
+  mkHover:EnableMouse(true)
+  mkHover:SetScript("OnEnter", function(self)
+    local mk = house.market
+    if not mk then return end
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:AddLine("Inflation du serveur")
+    GameTooltip:AddDoubleLine("Sur 7 jours", format("%+.1f %%", mk.infl7), 1, 1, 1, 1, 1, 1)
+    GameTooltip:AddDoubleLine("Fourchette fiable à 90 %", format("%+.1f %% à %+.1f %%", mk.lo, mk.hi), 1, 1, 1, 1, 1, 1)
+    if mk.infl14 then GameTooltip:AddDoubleLine("Sur 14 jours", format("%+.1f %%", mk.infl14), 1, 1, 1, 1, 1, 1) end
+    GameTooltip:AddDoubleLine("Objets du panier en hausse", format("%d %%", mk.up), 1, 1, 1, 1, 1, 1)
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine(GREY .. "Évolution du prix médian des 300 objets les plus échangés, entre le " .. (mk.day or "?")
+      .. " et 7 jours avant (médiane des objets). Calculé une fois par jour, jamais recalculé ensuite.|r", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  mkHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   -- ---------- colonne de gauche : recherche + liste
   local sb = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
@@ -1121,7 +1189,9 @@ local function createMain()
   f.tab, f.offset, f.cursor, f.list = "search", 0, 1, {}
   for k, b in pairs(f.tabs) do b:SetEnabled(k ~= "search") end
   f:SetScript("OnShow", function()
-    f.fresh:SetText(GREY .. (house.name or "") .. " · données d'il y a " .. ageText(house.ts) .. "|r")
+    local mk = house.market
+    f.fresh:SetText(GREY .. (house.name or "") .. " · données d'il y a " .. ageText(house.ts) .. "|r"
+      .. (mk and mk.infl7 and format("   %sMarché %+.0f %% / 7 j|r", mk.infl7 >= 0 and AMBER or GREEN, mk.infl7) or ""))
   end)
   f:Hide()
   return f

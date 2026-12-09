@@ -14,6 +14,7 @@ from pathlib import Path
 from bz.api import ROOT
 from bz.db import connect
 from bz.profile import export_profiles
+from bz.market import analyse, export_market
 
 BUCKETS = 100  # les historiques d'objets sont regroupés en 100 fichiers (id % 100)
 SITE_HISTORY_DAYS = 90
@@ -73,6 +74,8 @@ def export(out: Path, db=None):
         board["min7"] = typical_min(con, ah, board["ts"])
         board["liq"] = liquidity(con, ah, board["ts"])
         board["prof"] = export_profiles(con, ah, {r["id"] for r in board["rows"]})
+        board["ana"] = analyse(con, ah, board["ts"], {r["id"]: r["min"] for r in board["rows"]})
+        board["market"] = export_market(con, ah)
         lua_houses.append((h, board, addon_history(con, ah, board["ts"])))
 
     ids = set()
@@ -189,7 +192,9 @@ QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDA
 
 def write_lua(path: Path, houses, names=None):
     """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h, min habituel 7j,
-    liquidité 0-3, ventes/jour x10, % tranches 6 h avec vente, stock moyen},
+    liquidité 0-3, ventes/jour x10, % tranches 6 h avec vente, stock moyen,
+    volatilité x1000, référence 48 h, affaire (1 décrochage / 2 baisse), stock vs 24 h x100 si >= x2},
+    l'indice du marché (market),
     l'historique des prix (hist) pour la courbe, et les noms {nom, qualité} pour la recherche."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
              f"  generated = {int(time.time())},", "  names = {"]
@@ -200,15 +205,27 @@ def write_lua(path: Path, houses, names=None):
     for h, board, hist in houses:
         name = h["name"] or ""
         faction = "Horde" if "Horde" in name else "Alliance" if "Alliance" in name else "Neutral"
+        mk = board.get("market")
+        market = ""
+        if mk:
+            market = (f"market = {{ day = {lua_str(mk['day'])}, infl7 = {mk['infl7']:.1f}, lo = {mk['lo']:.1f}, "
+                      f"hi = {mk['hi']:.1f}, up = {mk['up']:.0f}"
+                      + (f", infl14 = {mk['infl14']:.1f}" if mk["infl14"] is not None else "") + " }, ")
         lines.append(f"    [{lua_str(h['key'])}] = {{ name = {lua_str(name)}, faction = {lua_str(faction)}, "
-                     f"ts = {board['ts']}, items = {{")
+                     f"ts = {board['ts']}, {market}items = {{")
         min7, liq = board.get("min7", {}), board.get("liq", {})
         for r in board["rows"]:
             vals = [r["min"], r["med"], round(r["med7"]) if r["med7"] else None, r["sold24"], r["min_prev"],
                     min7.get(r["id"])]
             lq = liq.get(r["id"])
             # liquidité : note, ventes/jour x10, % de tranches de 6 h avec vente, stock moyen
-            vals += [lq[0], round(lq[1] * 10), round(lq[2] * 100), round(lq[3])] if lq else []
+            vals += [lq[0], round(lq[1] * 10), round(lq[2] * 100), round(lq[3])] if lq else [None] * 4
+            # analyse : volatilité x1000, référence 48 h, affaire (1 décrochage, 2 baisse), stock vs 24 h x100
+            an = board.get("ana", {}).get(r["id"])
+            if an:
+                sigma, ref48, kind, ratio = an
+                vals += [round(sigma * 1000), round(ref48) if ref48 else None, kind or None,
+                         round(ratio * 100) if ratio and ratio >= 2 else None]
             while vals and vals[-1] is None:  # pas de « nil » inutiles en fin de liste
                 vals.pop()
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")
