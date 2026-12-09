@@ -1005,7 +1005,6 @@ local function farmRefresh()
   farm.v.coins:SetText(money(coins))
   farm.l.items:SetText(format("Objets (%d)", n))
   farm.v.items:SetText(money(items))
-  farm.v.total:SetText(money(total))
   farm.v.hour:SetText(sec >= 60 and money(total / sec * 3600) or GREY .. "—|r")
   farm.toggle:SetText(f.since and "Pause" or (sec > 0 and "Reprendre" or "Démarrer"))
 end
@@ -1055,7 +1054,7 @@ end
 
 local function buildFarm()
   local f = CreateFrame("Frame", "BZTerminalFarm", UIParent, "BackdropTemplate")
-  f:SetSize(240, 168)
+  f:SetSize(240, 150)
   f:SetFrameStrata("MEDIUM")
   f:SetClampedToScreen(true)
   f:SetMovable(true)
@@ -1093,13 +1092,13 @@ local function buildFarm()
   f.state:SetPoint("RIGHT", f, "TOPRIGHT", -12, -40)
 
   f.l, f.v = {}, {}
-  local rows = { { "coins", "Or ramassé" }, { "items", "Objets" }, { "total", "Total" }, { "hour", "Par heure" } }
+  local rows = { { "coins", "Or ramassé" }, { "items", "Objets" }, { "hour", "Par heure" } }
   for i, r in ipairs(rows) do
     local y = -62 - (i - 1) * 18
-    local l = f:CreateFontString(nil, "OVERLAY", i >= 3 and "GameFontNormal" or "GameFontHighlightSmall")
+    local l = f:CreateFontString(nil, "OVERLAY", i == 3 and "GameFontNormal" or "GameFontHighlightSmall")
     l:SetPoint("TOPLEFT", 12, y)
     l:SetText(r[2])
-    local v = f:CreateFontString(nil, "OVERLAY", i >= 3 and "GameFontHighlight" or "GameFontHighlightSmall")
+    local v = f:CreateFontString(nil, "OVERLAY", i == 3 and "GameFontHighlight" or "GameFontHighlightSmall")
     v:SetPoint("TOPRIGHT", -12, y)
     f.l[r[1]], f.v[r[1]] = l, v
   end
