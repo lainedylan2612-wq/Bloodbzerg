@@ -921,7 +921,7 @@ BINDING_NAME_BZTERMINAL_TOGGLE = "Ouvrir / fermer la recherche"
 
 -- ===================================================================== compteur de farm
 -- Chrono + or gagné pendant qu'il tourne : pièces ramassées + objets lootés, chaque objet valant
--- le plus haut entre son prix HV (prix min habituel 7 j) et son prix chez le marchand
+-- le plus haut entre son prix HV (prix min du dernier scan) et son prix chez le marchand
 -- (objets gris : prix marchand uniquement).
 
 local WATCH_TEX = "Interface\\Icons\\INV_Misc_PocketWatch_01"
@@ -950,7 +950,7 @@ local function unitValue(id)
   local _, _, quality, _, _, _, _, _, _, _, vendor = getInfo(id)
   if quality == 0 then return vendor, "vendeur" end
   local e = getHouse() and house.items[id]
-  local ah = e and (e[6] or e[1])
+  local ah = e and (e[1] or e[6]) -- prix min actuel (dernier scan), comme dans la fiche
   if ah and ah > (vendor or 0) then return ah, "HV" end
   return vendor, "vendeur"
 end
@@ -1049,7 +1049,7 @@ local function itemsTooltip(owner)
   end
   if #list > 15 then GameTooltip:AddLine(GREY .. "… et " .. (#list - 15) .. " autres|r") end
   if #list == 0 then GameTooltip:AddLine(GREY .. "Rien pour l'instant.|r") end
-  GameTooltip:AddLine(GREY .. "Valeur : prix HV habituel (7 j) ou prix marchand, le plus haut (gris : marchand).|r", 1, 1, 1, true)
+  GameTooltip:AddLine(GREY .. "Valeur : prix min HV du dernier scan ou prix marchand, le plus haut (gris : marchand).|r", 1, 1, 1, true)
   GameTooltip:Show()
 end
 
