@@ -2302,7 +2302,7 @@ function snipeRender()
                               money(s.ref), s.gain >= 0 and GREEN or RED, money(math.abs(s.gain))))
     ui.buyItem:SetEnabled(true)
   else
-    ui.selText:SetText(GREY .. "Clic : acheter · Clic droit : fiche du terminal|r")
+    ui.selText:SetText(GREY .. "Clic : afficher dans l'HV et acheter · Clic droit : fiche|r")
     ui.buyItem:SetEnabled(false)
   end
   snipeStatus()
@@ -2332,12 +2332,29 @@ local function snipeTooltip(row)
   GameTooltip:Show()
 end
 
+-- affiche l'objet dans l'HV de Blizzard (page d'achat directe, sinon recherche par nom)
+local function showInAH(id, r)
+  local ah = AuctionHouseFrame
+  if not ah then return end
+  local key = itemKey(id)
+  if ah.SelectBrowseResult and AHC.GetItemKeyInfo and AHC.GetItemKeyInfo(key) then
+    local ok = pcall(ah.SelectBrowseResult, ah, { itemKey = key, minPrice = r.price, totalQuantity = r.qty or 1 })
+    if ok then return end
+  end
+  local sb, name = ah.SearchBar, nameOf(id)
+  if sb and sb.SearchBox and name then
+    sb.SearchBox:SetText(name)
+    if sb.StartSearch then pcall(sb.StartSearch, sb) end
+  end
+end
+
 local function snipeClick(row, btn)
   local id = row.id
   local r = id and snipe.res[id]
   if not r then return end
   if btn == "RightButton" then return openItem(id) end
   snipe.sel = id
+  showInAH(id, r)
   if r.kind == "c" then
     -- marchandise : ouvre le panneau d'achat avec le carnet du scan, et redemande un carnet frais
     if not buy.ui then createBuy() end
