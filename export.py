@@ -146,7 +146,8 @@ SALES_FIX_TS = 1796570000  # 06/12/2026 : l'estimation des ventes ignore désorm
 
 
 def liquidity(con, ah, now, days=LIQ_DAYS):
-    """Note de liquidité par objet sur `days` jours : 0 = morte, 1 = lente, 2 = liquide, 3 = très liquide.
+    """Liquidité par objet sur `days` jours : (note, ventes/jour, % de tranches de 6 h avec vente, stock moyen).
+    Note : 0 = morte, 1 = lente, 2 = liquide, 3 = très liquide.
     Combine la régularité (part des tranches de 6 h avec au moins une vente) et la rotation
     (part du stock en vente qui part chaque jour)."""
     since = now - days * 86400
@@ -169,14 +170,15 @@ def liquidity(con, ah, now, days=LIQ_DAYS):
         reg = len(active[iid]) / len(slots)
         stock = sum(qty[iid]) / len(qty[iid]) if qty[iid] else 0
         turn = sold[iid] / days / stock if stock else 0
-        out[iid] = (3 if reg >= LIQ_REG[3] and turn >= LIQ_TURN[3] else
-                    2 if reg >= LIQ_REG[2] and turn >= LIQ_TURN[2] else
-                    1 if reg > 0 else 0)
+        lvl = (3 if reg >= LIQ_REG[3] and turn >= LIQ_TURN[3] else
+               2 if reg >= LIQ_REG[2] and turn >= LIQ_TURN[2] else
+               1 if reg > 0 else 0)
+        out[iid] = (lvl, sold[iid] / days, reg, stock)
     return out
 
 
-LIQ_REG = {3: 0.75, 2: 0.35}    # seuils de régularité
-LIQ_TURN = {3: 0.10, 2: 0.03}   # seuils de rotation (part du stock vendue par jour)
+LIQ_REG = {3: 0.80, 2: 0.50}    # seuils de régularité (part des tranches de 6 h avec au moins une vente)
+LIQ_TURN = {3: 0.30, 2: 0.10}   # seuils de rotation (part du stock vendue par jour) ; recalibrés le 09/12
 
 
 QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDARY": 5, "ARTIFACT": 6,
@@ -184,7 +186,8 @@ QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDA
 
 
 def write_lua(path: Path, houses, names=None):
-    """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h, min habituel 7j, liquidité 0-3},
+    """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h, min habituel 7j,
+    liquidité 0-3, ventes/jour x10, % tranches 6 h avec vente, stock moyen},
     l'historique des prix (hist) pour la courbe, et les noms {nom, qualité} pour la recherche."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
              f"  generated = {int(time.time())},", "  names = {"]
@@ -200,7 +203,10 @@ def write_lua(path: Path, houses, names=None):
         min7, liq = board.get("min7", {}), board.get("liq", {})
         for r in board["rows"]:
             vals = [r["min"], r["med"], round(r["med7"]) if r["med7"] else None, r["sold24"], r["min_prev"],
-                    min7.get(r["id"]), liq.get(r["id"])]
+                    min7.get(r["id"])]
+            lq = liq.get(r["id"])
+            # liquidité : note, ventes/jour x10, % de tranches de 6 h avec vente, stock moyen
+            vals += [lq[0], round(lq[1] * 10), round(lq[2] * 100), round(lq[3])] if lq else []
             while vals and vals[-1] is None:  # pas de « nil » inutiles en fin de liste
                 vals.pop()
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")

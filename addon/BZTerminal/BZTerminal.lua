@@ -5,7 +5,8 @@
 -- BZT_DATA.names[id]        = { nom, qualité }
 -- Compteur de farm : /bz farm (chrono, or ramassé, valeur des objets lootés, or par heure)
 -- BZT_DATA.houses[key]      = { name, faction, ts, items = {...}, hist = {...} }
---   items[id] = { min, médiane, médiane 7j, ventes 24h, min il y a 24h, prix min habituel 7j }  (cuivre/unité)
+--   items[id] = { min, médiane, médiane 7j, ventes 24h, min il y a 24h, prix min habituel 7j,  (cuivre/unité)
+--                 liquidité 0-3, ventes/jour x10, % des tranches de 6 h avec vente, stock moyen }
 --   hist[id]  = "age:min:med;..." (base 36, âge en heures, du plus ancien au plus récent)
 
 local TITLE = "|cffffa028BZ Terminal|r"
@@ -909,6 +910,30 @@ local function createMain()
     v:SetPoint("TOPLEFT", l, "BOTTOMLEFT", 0, -3)
     d.v[i] = v
   end
+  -- survol de la case Liquidité : les chiffres derrière la note
+  local lqHover = CreateFrame("Frame", nil, B)
+  lqHover:SetPoint("TOPLEFT", 3 * colW, -50)
+  lqHover:SetSize(colW, 36)
+  lqHover:EnableMouse(true)
+  lqHover:SetScript("OnEnter", function(self)
+    local e = f.current and entry(f.current)
+    if not (e and e[7]) then return end
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:AddLine("Liquidité sur 7 jours")
+    if e[8] then
+      local perDay = e[8] / 10
+      GameTooltip:AddDoubleLine("Ventes estimées", (perDay < 1 and "< 1" or format("~%d", floor(perDay + 0.5))) .. " / jour",
+                                1, 1, 1, 1, 1, 1)
+      GameTooltip:AddDoubleLine("Vendu dans", e[9] .. " % des tranches de 6 h", 1, 1, 1, 1, 1, 1)
+      GameTooltip:AddDoubleLine("Stock moyen en vente", tostring(e[10]), 1, 1, 1, 1, 1, 1)
+    end
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine(GREY .. "Très liquide : ventes dans 80 % des tranches et 30 % du stock vendu par jour.\n"
+      .. "Liquide : 50 % des tranches et 10 % du stock par jour. Lente : quelques ventes. Morte : aucune.\n"
+      .. "Les ventes sont estimées (annonces disparues hors re-mises en vente).|r", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  lqHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   d.b30 = button(B, "30 j", 46, 20, function() setDays(30) end)
   d.b30:SetPoint("TOPRIGHT", 0, -96)
