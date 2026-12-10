@@ -14,7 +14,7 @@ from pathlib import Path
 from bz.api import ROOT
 from bz.db import connect
 from bz.profile import export_profiles
-from bz.market import analyse, export_market, refuges
+from bz.market import analyse, book, deal_depth, depth_price, export_market, refuges
 
 BUCKETS = 100  # les historiques d'objets sont regroupés en 100 fichiers (id % 100)
 SITE_HISTORY_DAYS = 90
@@ -74,7 +74,16 @@ def export(out: Path, db=None):
         board["min7"] = typical_min(con, ah, board["ts"])
         board["liq"] = liquidity(con, ah, board["ts"])
         board["prof"] = export_profiles(con, ah, {r["id"] for r in board["rows"]})
-        board["ana"] = analyse(con, ah, board["ts"], {r["id"]: r["min"] for r in board["rows"]})
+        # affaires : jugées sur le prix moyen des 10 % d'unités les moins chères (pas sur une annonce isolée)
+        bk = book(con, ah)
+        deal_price = {iid: depth_price(lv) for iid, lv in bk.items()}
+        board["ana"] = analyse(con, ah, board["ts"], {r["id"]: deal_price.get(r["id"], r["min"]) for r in board["rows"]})
+        board["deal"] = {}  # décrochages : (prix 10 %, unités ramassables, gain total)
+        for iid, an in board["ana"].items():
+            if an[2] == 1 and an[1] and iid in bk:
+                lq = board["liq"].get(iid)
+                units, gain = deal_depth(bk[iid], an[1], lq[1] if lq else 0)
+                board["deal"][iid] = (deal_price[iid], units, gain)
         board["market"] = export_market(con, ah)
         board["refuge"], board["refm"] = refuges(con, ah, board["ts"], {r["id"]: r["min"] for r in board["rows"]},
                                                  board["liq"], board["ana"])
@@ -230,7 +239,8 @@ QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDA
 def write_lua(path: Path, houses, names=None):
     """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h, min habituel 7j,
     liquidité 0-3, ventes/jour x10, % tranches 6 h avec vente, stock moyen,
-    volatilité x1000, référence 48 h, affaire (1 décrochage / 2 baisse), stock vs 24 h x100 si >= x2, volatilité de la bande x1000, refuge : hausse sur 14 j en pour mille},
+    volatilité x1000, référence 48 h, affaire (1 décrochage / 2 baisse), stock vs 24 h x100 si >= x2, volatilité de la bande x1000, refuge : hausse sur 14 j en pour mille,
+    décrochage : prix moyen des 10 % d'unités les moins chères, unités ramassables, gain total},
     l'indice du marché (market) et les noms {nom, qualité} pour la recherche.
     L'historique des prix (courbe) est à part : History.lua (voir write_history_lua)."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
@@ -267,9 +277,18 @@ def write_lua(path: Path, houses, names=None):
                          round(ratio * 100) if ratio and ratio >= 2 else None,
                          round(bsig * 1000) if bsig else None]
             # refuge (voir bz/market.py refuges) : hausse sur 14 j en pour mille, absent sinon
+            extra = {}
             ch = board.get("refuge", {}).get(r["id"])
             if ch is not None:
-                vals += [None] * (15 - len(vals)) + [round(ch * 1000)]
+                extra[16] = round(ch * 1000)
+            # décrochage : prix moyen des 10 % les moins chers, unités ramassables, gain total (cuivre)
+            dl = board.get("deal", {}).get(r["id"])
+            if dl:
+                extra.update({17: round(dl[0]), 18: dl[1], 19: round(dl[2])})
+            if extra:
+                vals += [None] * (max(extra) - len(vals))
+                for k, v in extra.items():
+                    vals[k - 1] = v
             while vals and vals[-1] is None:  # pas de « nil » inutiles en fin de liste
                 vals.pop()
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")

@@ -175,6 +175,48 @@ def band_sigma(pts):
     return 1.4826 * statistics.median(abs(x - c) for x in res)
 
 
+DEAL_DEPTH = 0.10       # prix d'une affaire : moyenne payée pour les 10 % d'unités les moins chères
+DEAL_RESALE_DAYS = 7    # ramassable : pas plus que ce qui se vend en 7 jours
+
+
+def book(con, ah):
+    """Carnet actuel : {id: [(prix unitaire, quantité), ...] du moins cher au plus cher}."""
+    out = defaultdict(list)
+    for iid, p, q in con.execute("""SELECT item_id, unit_price, SUM(quantity) FROM live_auctions
+                                    WHERE ah_key=? AND unit_price>0 GROUP BY item_id, unit_price
+                                    ORDER BY item_id, unit_price""", (ah,)):
+        out[iid].append((p, q))
+    return out
+
+
+def depth_price(levels):
+    """Prix moyen payé pour acheter les 10 % d'unités les moins chères (au moins 1 unité).
+    Une annonce isolée d'1 unité très bas (souvent un appât) ne suffit plus à faire une affaire."""
+    total = sum(q for _, q in levels)
+    need = max(1, math.ceil(total * DEAL_DEPTH))
+    cost, got = 0, 0
+    for p, q in levels:
+        take = min(q, need - got)
+        cost, got = cost + p * take, got + take
+        if got >= need:
+            break
+    return cost / got
+
+
+def deal_depth(levels, ref, per_day):
+    """(unités ramassables, gain total) d'un décrochage : annonces sous le seuil de revente (référence 48 h
+    moins les 5 % de l'HV), les moins chères d'abord, sans dépasser ce qui se vend en DEAL_RESALE_DAYS jours."""
+    be = ref * AH_CUT
+    cap = max(1, int(per_day * DEAL_RESALE_DAYS)) if per_day else 1
+    units, gain = 0, 0
+    for p, q in levels:
+        if p >= be or units >= cap:
+            break
+        take = min(q, cap - units)
+        units, gain = units + take, gain + (be - p) * take
+    return units, gain
+
+
 def analyse(con, ah, now, current):
     """Pour chaque objet en vente : (volatilité, référence 48 h, type d'affaire, rapport de stock sur 24 h,
     volatilité de la bande). current = {id: prix min actuel}.

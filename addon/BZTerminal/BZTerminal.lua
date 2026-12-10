@@ -1164,28 +1164,42 @@ local function listItems()
       or format("%d refuge%s : ont suivi le marché 2 semaines d'affilée%s", #list, #list > 1 and "s" or "",
                 house.refm and format(" (marché %+.0f %%/14 j)", house.refm) or ""))
   elseif tab == "deals" then
-    local list, nDrop, nSlide = {}, 0, 0
+    -- décrochages : prix = moyenne des 10 % d'unités les moins chères (e[17]), triés par gain total
+    -- ramassable (e[19], sans dépasser ce qui se vend en 7 j) ; repli sur le prix min (anciennes données)
+    local drops, slides = {}, {}
     for id, e in pairs(house.items) do
       local kind, ref = dealInfo(e)
-      if kind then
-        list[#list + 1] = { id = id, kind = kind, gain = ref * AH_CUT - e[1], pct = (1 - e[1] / ref) * 100 }
-        if kind == 1 then nDrop = nDrop + 1 else nSlide = nSlide + 1 end
+      if kind == 1 then
+        local buy = e[17] or e[1]
+        drops[#drops + 1] = { id = id, buy = buy, units = e[18], total = e[19] or (ref * AH_CUT - buy),
+                              pct = (1 - buy / ref) * 100 }
+      elseif kind == 2 then
+        slides[#slides + 1] = { id = id, gold = (e[8] or 0) * e[1] }
       end
     end
-    -- décrochages d'abord, puis baisses ; chacun par gain net par unité (après commission)
-    table.sort(list, function(a, b)
-      if a.kind ~= b.kind then return a.kind < b.kind end
-      return a.gain > b.gain
-    end)
+    table.sort(drops, function(a, b) if a.total ~= b.total then return a.total > b.total end return a.id < b.id end)
     local rows = {}
-    for _, d in ipairs(list) do
-      local tag = d.kind == 1 and format("%s-%d%%|r", GREEN, floor(d.pct + 0.5)) or AMBER .. "baisse|r"
-      rows[#rows + 1] = { id = d.id, right = priceOf(d.id) .. " " .. tag }
+    for _, d in ipairs(drops) do
+      rows[#rows + 1] = { id = d.id, right = money(d.buy) .. format(" %s-%d%%|r", GREEN, floor(d.pct + 0.5))
+        .. (d.units and format(" %sx%d|r %s+%s|r", GREY, d.units, GREEN, money(d.total)) or "") }
     end
-    addGrouped(out, rows, initSaved().dealClosed) -- par type, dans chaque type : décrochages puis baisses
-    main.count:SetText(#list == 0 and GREY .. "Pas d'affaire repérée pour l'instant.|r"
-                       or format("%s%d décrochage%s|r · %s%d en baisse continue|r", GREEN, nDrop, nDrop > 1 and "s" or "",
-                                 AMBER, nSlide))
+    local closed = initSaved().dealClosed
+    addGrouped(out, rows, closed, true) -- par type ; types et objets dans l'ordre du gain total
+    -- baisses continues : pas des occasions d'achat (le prix peut continuer de chuter) : groupe à part, replié
+    if #slides > 0 then
+      table.sort(slides, function(a, b) return a.gold > b.gold end)
+      local open = closed.slideOpen
+      out[#out + 1] = { header = "slideOpen", text = format("%s%s En baisse : prudence|r %s(%d)|r", AMBER,
+                                                           open and "-" or "+", GREY, #slides) }
+      if open then
+        for _, s in ipairs(slides) do
+          out[#out + 1] = { id = s.id, right = priceOf(s.id) .. " " .. AMBER .. "baisse|r" }
+        end
+      end
+    end
+    main.count:SetText(#drops + #slides == 0 and GREY .. "Pas d'affaire repérée pour l'instant.|r"
+                       or format("%s%d décrochage%s|r%s · %s%d en baisse|r %s(groupe en bas)|r", GREEN, #drops,
+                                 #drops > 1 and "s" or "", GREY .. " (gain total ramassable)|r", AMBER, #slides, GREY))
   else
     local text = main.search:GetText() or ""
     if text:find("%S") then
@@ -1325,10 +1339,14 @@ function selectItem(id, keepRecent)
   local chips, tips = {}, {}
   local kind, ref = dealInfo(e)
   if kind == 1 then
-    local pct = floor((1 - e[1] / ref) * 100 + 0.5)
+    local buy = e[17] or e[1]
+    local pct = floor((1 - buy / ref) * 100 + 0.5)
     chips[#chips + 1] = format("%sDécrochage -%d %%|r", GREEN, pct)
-    tips[#tips + 1] = { GREEN .. "Décrochage|r", format("%d %% sous son prix normal des dernières 48 h. Gain ~%s par unité "
-      .. "si tu le revends à ce prix (après les 5 %% de commission).", pct, money(ref * AH_CUT - e[1])) }
+    tips[#tips + 1] = { GREEN .. "Décrochage|r", format("%d %% sous son prix normal des dernières 48 h (prix moyen des 10 %% "
+      .. "d'unités les moins chères : %s). Gain ~%s par unité si tu le revends à ce prix (après les 5 %% de commission).",
+      pct, money(buy), money(ref * AH_CUT - buy))
+      .. (e[18] and format(" Ramassable : %d unités sous le seuil de revente (au plus ce qui se vend en 7 j), gain total ~%s.",
+                           e[18], money(e[19])) or "") }
   elseif kind == 2 then
     chips[#chips + 1] = AMBER .. "Baisse continue|r"
     tips[#tips + 1] = { AMBER .. "Baisse continue|r", "Le prix baisse depuis plusieurs jours : il peut continuer. Prudence avant d'acheter." }
@@ -2595,7 +2613,7 @@ local function snipeTargets()
   for id in pairs(s.fav) do add(id) end
   local deals, rest = {}, {}
   for id, e in pairs(h.items) do
-    if dealInfo(e) then deals[#deals + 1] = id
+    if dealInfo(e) == 1 then deals[#deals + 1] = id -- les baisses continues ne sont pas des occasions
     elseif e[7] and e[7] >= 2 and e[8] then rest[#rest + 1] = id end
   end
   local function flow(id) local e = entry(id); return (e[8] or 0) * (resaleRef(e) or 0) end
