@@ -1667,12 +1667,6 @@ local function createMain()
     updateRows()
   end)
 
-  local hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-  hint:SetPoint("BOTTOMLEFT", 16, 12)
-  hint:SetWidth(LW)
-  hint:SetJustifyH("LEFT")
-  hint:SetText("Haut/Bas + Entrée : ouvrir · Tab : onglet · Clic droit : favori\nMaj+clic : lien dans le chat · Ctrl+clic : essayer")
-
   local sep = f:CreateTexture(nil, "BORDER")
   sep:SetColorTexture(1, 0.63, 0.16, 0.25)
   sep:SetSize(1, H - 50)
