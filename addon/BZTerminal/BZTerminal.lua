@@ -3060,6 +3060,12 @@ end
 FL.mail = CreateFrame("Frame")
 for _, e in ipairs({ "MAIL_SHOW", "MAIL_INBOX_UPDATE" }) do pcall(FL.mail.RegisterEvent, FL.mail, e) end
 FL.mail:SetScript("OnEvent", function() FL.scanMail() end)
+-- « Tout ouvrir » / prendre l'or d'un courrier : on relit les factures juste avant qu'il disparaisse
+if hooksecurefunc then
+  for _, fn in ipairs({ "TakeInboxMoney", "AutoLootMailItem", "TakeInboxItem", "DeleteInboxItem" }) do
+    if _G[fn] then hooksecurefunc(fn, function() pcall(FL.scanMail) end) end
+  end
+end
 
 local buyEv = CreateFrame("Frame")
 if AHC and AHC.StartCommoditiesPurchase then
