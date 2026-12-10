@@ -306,13 +306,9 @@ local function addPrices(tooltip, itemID)
     print(TITLE .. " diag : objet " .. tostring(itemID) .. " via " .. tostring(diagSource or "Blizzard")
       .. (not getHouse() and " | pas de données" or e and e[1] and " | en vente" or " | pas en vente"))
   end
-  local flipped = itemID and FL.of(itemID)
-  if (not e or not e[1]) and not flipped then return end -- pas en vente : rien dans l'infobulle
+  if not e or not e[1] then return end -- pas en vente : rien dans l'infobulle
   -- une seule ligne : fraîcheur des données + prix min actuel (détails : Alt+clic)
-  if e and e[1] then
-    tooltip:AddDoubleLine(TITLE .. GREY .. " · il y a " .. ageText(house.ts) .. "|r", money(e[1]), 1, 1, 1, 1, 1, 1)
-  end
-  if flipped then FL.tooltip(tooltip, itemID) end
+  tooltip:AddDoubleLine(TITLE .. GREY .. " · il y a " .. ageText(house.ts) .. "|r", money(e[1]), 1, 1, 1, 1, 1, 1)
   tooltip:Show()
   if diag and tooltip == GameTooltip and C_Timer then
     C_Timer.After(0.5, function()
@@ -1550,7 +1546,15 @@ local function createMain()
     row.name:SetJustifyH("LEFT")
     row.name:SetWordWrap(false)
     row:SetScript("OnClick", rowClick)
-    row:SetScript("OnEnter", function(self) if self.id then showItemTooltip(self, self.id) end end)
+    row:SetScript("OnEnter", function(self)
+      if not self.id then return end
+      showItemTooltip(self, self.id)
+      -- onglet Revente : prix d'achat, seuil de revente et historique (pas dans les infobulles du jeu)
+      if f.tab == "flip" and FL.of(self.id) then
+        FL.tooltip(GameTooltip, self.id)
+        GameTooltip:Show()
+      end
+    end)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
     f.rows[i] = row
   end
