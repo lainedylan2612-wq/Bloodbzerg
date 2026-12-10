@@ -3115,11 +3115,48 @@ function FL.parseMoney(s)
   return total > 0 and floor(total + 0.5) or nil
 end
 
+-- annule le dernier achat ajouté à la main (pour l'objet donné, sinon le dernier ajouté)
+function FL.manualUndo(id)
+  local s = initSaved()
+  id = id or s.flipLastManual
+  if not (id and FL.of(id)) then -- pas d'objet précis : l'ajout manuel le plus récent, tous objets confondus
+    local bestT
+    for fid, fl in pairs(s.flip) do
+      for _, l in ipairs(fl.log or {}) do
+        if l.manual and not l.sold and (not bestT or l.t > bestT) then id, bestT = fid, l.t end
+      end
+    end
+  end
+  local f = id and FL.of(id)
+  if f then
+    for i = #f.log, 1, -1 do
+      local l = f.log[i]
+      if l.manual and not l.sold then
+        local cost = l.c or l.u * l.q
+        table.remove(f.log, i)
+        f.qty, f.cost = f.qty - l.q, f.cost - cost
+        if f.qty <= 0 then s.flip[id] = nil end
+        if s.flipLastManual == id then s.flipLastManual = nil end
+        print(format("%s : ajout annulé, %d x %s à %s retirés du suivi.", TITLE, l.q, coloredName(id), money(cost / l.q)))
+        if main and main:IsShown() and main.tab == "flip" then refreshList(true) end
+        return
+      end
+    end
+  end
+  print(TITLE .. " : aucun ajout manuel à annuler" .. (id and (" pour " .. coloredName(id)) or "") .. ".")
+end
+
 function FL.manualAdd(args, id)
-  local usage = TITLE .. " : tape |cffffd100/bz ajout|r puis Maj+clic sur l'objet, la quantité et le prix unitaire payé. "
-    .. "Ex. : |cffffd100/bz ajout [Runecloth Bag] 20 3po|r  (prix : 3po50, 75pa, 3,5…)"
+  local usage = TITLE .. " : tape |cffffd100/bz ajout|r puis Maj+clic sur l'objet, la quantité et le prix payé "
+    .. "(par unité, ou ajoute « total »). Ex. : |cffffd100/bz ajout [Runecloth Bag] 20 3po|r ou "
+    .. "|cffffd100/bz ajout [Runecloth Bag] 38 30po50 total|r. Erreur : |cffffd100/bz ajout annuler|r"
   -- on retire le lien de l'objet, il reste « quantité prix »
   local rest = (args or ""):gsub("|c%x+|H.-|h.-|h|r", ""):gsub("|H.-|h.-|h", "")
+  if rest:lower():find("^%s*annul") then return FL.manualUndo(id) end
+  -- « total » (ou « tot ») : le prix donné est celui de tout le lot, pas d'une unité
+  local isTotal = false
+  rest = rest:gsub("%s+[Tt][Oo][Tt][Aa]?[Ll]?%s*$", function() isTotal = true return "" end)
+  rest = rest:gsub("^(.-%d+%s+)[Tt][Oo][Tt][Aa]?[Ll]?%s+", function(a) isTotal = true return a end)
   local name, qty, price = rest:match("^%s*(.-)%s*(%d+)%s+(%S.-)%s*$")
   -- pas de lien : le nom tapé (sans faute, majuscules indifférentes)
   if not id and name and name ~= "" and type(BZT_DATA) == "table" and BZT_DATA.names then
@@ -3128,14 +3165,18 @@ function FL.manualAdd(args, id)
       if type(n) == "table" and n[1] and n[1]:lower() == want then id = nid break end
     end
   end
-  local unit = FL.parseMoney(price)
+  local paid = FL.parseMoney(price)
   qty = tonumber(qty)
-  if not id or not qty or qty <= 0 or not unit then print(usage) return end
-  local f = FL.add(id, qty, unit * qty)
+  if not id or not qty or qty <= 0 or not paid then print(usage) return end
+  local total = isTotal and paid or paid * qty
+  local unit = total / qty
+  local f = FL.add(id, qty, total)
   if not f then print(usage) return end
-  f.log[#f.log].manual = true
-  print(format("%s : achat ajouté à la main, %d x %s à %s → revends au moins à %s%s|r (stock suivi : %d)", TITLE, qty,
-               coloredName(id), money(unit), GREEN, money(FL.breakEven(unit)), f.qty))
+  f.log[#f.log].manual, f.log[#f.log].c = true, total
+  initSaved().flipLastManual = id
+  print(format("%s : achat ajouté à la main, %d x %s pour %s en tout (%s l'unité) → revends au moins à %s%s|r l'unité "
+               .. "(stock suivi : %d). Erreur ? |cffffd100/bz ajout annuler|r", TITLE, qty, coloredName(id), money(total),
+               money(unit), GREEN, money(FL.breakEven(unit)), f.qty))
   if main and main:IsShown() and main.tab == "flip" then refreshList(true) end
 end
 
@@ -3143,8 +3184,9 @@ end
 function FL.manualPrompt()
   local open = ChatFrame_OpenChat or (ChatFrameUtil and ChatFrameUtil.OpenChat)
   if open then open("/bz ajout ") end
-  print(TITLE .. " : Maj+clic sur l'objet (sacs), puis tape la quantité et le prix unitaire payé, et Entrée. "
-    .. "Ex. : |cffffd100/bz ajout [Runecloth Bag] 20 3po|r")
+  print(TITLE .. " : Maj+clic sur l'objet (sacs), puis la quantité et le prix payé par unité, et Entrée. "
+    .. "Ex. : |cffffd100/bz ajout [Runecloth Bag] 20 3po|r. Prix de tout le lot : ajoute « total », "
+    .. "ex. |cffffd100/bz ajout [Runecloth Bag] 38 30po50 total|r")
 end
 
 -- ===================================================================== archive des gains (fenêtre)
