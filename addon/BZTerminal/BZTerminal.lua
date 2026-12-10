@@ -196,8 +196,74 @@ local function initSaved()
     saved.dealClosed = saved.dealClosed or {} -- catégories d'affaires repliées
     saved.refClosed = saved.refClosed or {}   -- catégories de refuges repliées
     saved.snipeClosed = saved.snipeClosed or {} -- catégories du snipe repliées
+    saved.flip = saved.flip or {}               -- achats suivis pour la revente (voir « achat-revente »)
   end
   return saved
+end
+
+-- ===================================================================== achat-revente (achats suivis)
+-- saved.flip[id] = { qty = unités encore à revendre, cost = ce qu'elles t'ont coûté au total,
+--                    log = { {t = date, q = quantité, u = prix unitaire, sold = true si c'est une vente}, ... } }
+-- Seuls les achats faits pendant que le suivi est ALLUMÉ (bouton sous l'HV) sont enregistrés.
+
+local FL = {}
+
+-- prix de revente minimum pour ne rien perdre : l'HV garde 5 %, donc il faut vendre au moins prix / 0,95
+function FL.breakEven(unit) return math.ceil(unit / AH_CUT) end
+
+function FL.of(id)
+  local f = initSaved().flip[id]
+  return f and f.qty and f.qty > 0 and f or nil
+end
+
+function FL.avg(f) return f.cost / f.qty end
+
+function FL.add(id, qty, total)
+  if not (id and qty and qty > 0 and total and total > 0) then return end
+  local fl = initSaved().flip
+  local f = fl[id] or { qty = 0, cost = 0, log = {} }
+  fl[id] = f
+  f.qty, f.cost = f.qty + qty, f.cost + total
+  table.insert(f.log, { t = time(), q = qty, u = floor(total / qty + 0.5) })
+  while #f.log > 30 do table.remove(f.log, 1) end
+  return f
+end
+
+-- tu as revendu (ou retiré) `qty` unités : le stock baisse, le prix moyen des restantes ne change pas
+function FL.sold(id, qty)
+  local f = FL.of(id)
+  if not f then return end
+  qty = math.min(qty or f.qty, f.qty)
+  if qty <= 0 then return end
+  local avg = FL.avg(f)
+  f.qty = f.qty - qty
+  f.cost = f.qty > 0 and avg * f.qty or 0
+  table.insert(f.log, { t = time(), q = qty, sold = true })
+  while #f.log > 30 do table.remove(f.log, 1) end
+  if f.qty <= 0 then initSaved().flip[id] = nil end
+end
+
+-- lignes d'infobulle : stock suivi, prix moyen, seuil de revente, derniers achats
+function FL.tooltip(tooltip, id)
+  local f = FL.of(id)
+  if not f then return end
+  local avg = FL.avg(f)
+  tooltip:AddLine(" ")
+  tooltip:AddDoubleLine(AMBER .. "Achat-revente|r", format("%d en stock", f.qty), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Prix d'achat moyen", money(avg), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Revendre au moins à", GREEN .. money(FL.breakEven(avg)) .. "|r", 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine(GREY .. "+10 % / +20 % de gain|r",
+                        GREY .. money(FL.breakEven(avg * 1.1)) .. " / " .. money(FL.breakEven(avg * 1.2)) .. "|r", 1, 1, 1, 1, 1, 1)
+  local n = 0
+  for i = #f.log, 1, -1 do
+    local l = f.log[i]
+    n = n + 1
+    if n > 4 then break end
+    local d = date("*t", l.t)
+    tooltip:AddDoubleLine(GREY .. format("%02d/%02d %02dh%02d", d.day, d.month, d.hour, d.min) .. "|r",
+                          GREY .. (l.sold and format("vendu %d", l.q) or format("acheté %d x %s", l.q, money(l.u))) .. "|r",
+                          1, 1, 1, 1, 1, 1)
+  end
 end
 
 -- ===================================================================== infobulle
@@ -223,9 +289,13 @@ local function addPrices(tooltip, itemID)
     print(TITLE .. " diag : objet " .. tostring(itemID) .. " via " .. tostring(diagSource or "Blizzard")
       .. (not getHouse() and " | pas de données" or e and e[1] and " | en vente" or " | pas en vente"))
   end
-  if not e or not e[1] then return end -- pas en vente : rien dans l'infobulle
+  local flipped = itemID and FL.of(itemID)
+  if (not e or not e[1]) and not flipped then return end -- pas en vente : rien dans l'infobulle
   -- une seule ligne : fraîcheur des données + prix min actuel (détails : Alt+clic)
-  tooltip:AddDoubleLine(TITLE .. GREY .. " · il y a " .. ageText(house.ts) .. "|r", money(e[1]), 1, 1, 1, 1, 1, 1)
+  if e and e[1] then
+    tooltip:AddDoubleLine(TITLE .. GREY .. " · il y a " .. ageText(house.ts) .. "|r", money(e[1]), 1, 1, 1, 1, 1, 1)
+  end
+  if flipped then FL.tooltip(tooltip, itemID) end
   tooltip:Show()
   if diag and tooltip == GameTooltip and C_Timer then
     C_Timer.After(0.5, function()
@@ -895,6 +965,24 @@ local function listItems()
     addGrouped(out, rows, initSaved().favClosed)
     main.count:SetText(total == 0 and GREY .. "Aucun favori : clic droit sur un objet pour l'ajouter.|r"
                        or total .. " favori" .. (total > 1 and "s" or "") .. GREY .. " · clic sur une catégorie pour la replier|r")
+  elseif tab == "flip" then
+    local rows, invested, n = {}, 0, 0
+    for id, f in pairs(initSaved().flip) do
+      if f.qty and f.qty > 0 then
+        local avg = FL.avg(f)
+        local be = FL.breakEven(avg)
+        local e = entry(id)
+        -- vert : le prix actuel de l'HV couvre ton prix d'achat + les 5 % ; rouge : tu vendrais à perte
+        local col = e and e[1] and (e[1] >= be and GREEN or RED) or GREY
+        rows[#rows + 1] = { id = id, t = f.log[#f.log] and f.log[#f.log].t or 0,
+                            right = format("%d x  %smin %s|r", f.qty, col, money(be)) }
+        invested, n = invested + f.cost, n + 1
+      end
+    end
+    table.sort(rows, function(a, b) return a.t > b.t end) -- derniers achats en haut
+    for _, r in ipairs(rows) do out[#out + 1] = r end
+    main.count:SetText(n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » sous l'HV avant d'acheter.|r"
+      or format("%d objet%s · investi %s %s· clic droit : vendu|r", n, n > 1 and "s" or "", money(invested), GREY))
   elseif tab == "refuge" then
     local list = {}
     for id, e in pairs(house.items) do
@@ -1175,11 +1263,44 @@ local function toggleGroup(c)
   refreshList(true)
 end
 
+-- clic droit dans l'onglet Revente : « combien en as-tu vendu ? » (prérempli avec tout le stock)
+function FL.askSold(id)
+  local f = FL.of(id)
+  if not (f and StaticPopupDialogs and StaticPopup_Show) then return end
+  StaticPopupDialogs.BZT_FLIP_SOLD = StaticPopupDialogs.BZT_FLIP_SOLD or {
+    text = "%s\nCombien en as-tu vendu (ou veux-tu retirer du suivi) ?",
+    button1 = "Valider", button2 = "Annuler", hasEditBox = true, timeout = 0, whileDead = true,
+    hideOnEscape = true, preferredIndex = 3,
+    OnShow = function(self, data)
+      local eb = self.editBox or self.EditBox
+      eb:SetText(tostring(FL.of(data) and FL.of(data).qty or ""))
+      eb:HighlightText()
+    end,
+    OnAccept = function(self, data)
+      local eb = self.editBox or self.EditBox
+      local q = tonumber(eb:GetText())
+      if q and q > 0 then
+        FL.sold(data, floor(q))
+        if main and main:IsShown() then refreshList(true) end
+      end
+    end,
+    EditBoxOnEnterPressed = function(self)
+      local p = self:GetParent()
+      StaticPopupDialogs.BZT_FLIP_SOLD.OnAccept(p, p.data)
+      p:Hide()
+    end,
+  }
+  StaticPopup_Show("BZT_FLIP_SOLD", coloredName(id), nil, id)
+end
+
 local function rowClick(row, button)
   if row.header then return toggleGroup(row.header) end
   local id = row.id
   if not id then return end
-  if button == "RightButton" then return toggleFav(id) end
+  if button == "RightButton" then
+    if main.tab == "flip" then return FL.askSold(id) end
+    return toggleFav(id)
+  end
   if IsShiftKeyDown() then return sendLink(id) end
   if IsControlKeyDown() then
     local link = itemLink(id)
@@ -1289,20 +1410,39 @@ local function createMain()
     if key == "UP" then moveCursor(-1) elseif key == "DOWN" then moveCursor(1) end
   end)
   sb:SetScript("OnTabPressed", function()
-    local order = { search = "fav", fav = "deals", deals = "refuge", refuge = "search" }
+    local order = { search = "fav", fav = "deals", deals = "refuge", refuge = "flip", flip = "search" }
     setTab(order[f.tab] or "search")
   end)
 
   f.tabs = {
-    search = button(f, "Recherche", 70, 20, function() setTab("search"); sb:SetFocus() end),
-    fav = button(f, STAR .. " Favoris", 70, 20, function() setTab("fav") end),
-    deals = button(f, "Affaires", 70, 20, function() setTab("deals") end),
-    refuge = button(f, "Refuges", 70, 20, function() setTab("refuge") end),
+    search = button(f, "Recherche", 62, 20, function() setTab("search"); sb:SetFocus() end),
+    fav = button(f, STAR .. " Favoris", 60, 20, function() setTab("fav") end),
+    deals = button(f, "Affaires", 56, 20, function() setTab("deals") end),
+    refuge = button(f, "Refuges", 56, 20, function() setTab("refuge") end),
+    flip = button(f, "Revente", 56, 20, function() setTab("flip") end),
   }
+  for _, b in pairs(f.tabs) do
+    if b.SetNormalFontObject and GameFontNormalSmall then
+      b:SetNormalFontObject(GameFontNormalSmall)
+      b:SetHighlightFontObject(GameFontHighlightSmall)
+      b:SetDisabledFontObject(GameFontDisableSmall)
+    end
+  end
   f.tabs.search:SetPoint("TOPLEFT", 14, -70)
-  f.tabs.fav:SetPoint("LEFT", f.tabs.search, "RIGHT", 6, 0)
-  f.tabs.deals:SetPoint("LEFT", f.tabs.fav, "RIGHT", 6, 0)
-  f.tabs.refuge:SetPoint("LEFT", f.tabs.deals, "RIGHT", 6, 0)
+  f.tabs.fav:SetPoint("LEFT", f.tabs.search, "RIGHT", 3, 0)
+  f.tabs.deals:SetPoint("LEFT", f.tabs.fav, "RIGHT", 3, 0)
+  f.tabs.refuge:SetPoint("LEFT", f.tabs.deals, "RIGHT", 3, 0)
+  f.tabs.flip:SetPoint("LEFT", f.tabs.refuge, "RIGHT", 3, 0)
+  f.tabs.flip:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Achat-revente")
+    GameTooltip:AddLine("Les achats faits pendant que « Suivi revente » est allumé (bouton sous l'HV), "
+      .. "avec le prix minimum de revente pour couvrir ton prix d'achat et les 5 % de l'HV.", 1, 1, 1, true)
+    GameTooltip:AddLine(GREY .. "Vert : le prix actuel de l'HV te fait gagner. Rouge : tu vendrais à perte.\n"
+      .. "Clic droit sur un objet quand tu l'as revendu.|r", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  f.tabs.flip:SetScript("OnLeave", function() GameTooltip:Hide() end)
   f.tabs.refuge:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Refuges contre l'inflation")
@@ -2630,10 +2770,9 @@ end
 -- Bouton sous l'HV : rafraîchit toutes les N s la page affichée (liste de recherche, objet, composant).
 -- Il s'ARRÊTE dès que tu touches à un achat : quantité tapée ou cliquée, ligne d'annonce
 -- sélectionnée, fenêtre de confirmation, ou achat en cours dans le panneau BZ.
-local AUTO_PERIOD = 5
-local auto = { on = false }
+local auto = { on = false, PERIOD = 5 }
 
-local function autoLabel(reason)
+function auto.label(reason)
   local b = auto.btn
   if not b then return end
   if auto.on then
@@ -2644,41 +2783,41 @@ local function autoLabel(reason)
   end
 end
 
-local function autoStop(reason)
+function auto.stop(reason)
   if not auto.on then return end
   auto.on = false
-  autoLabel(reason)
+  auto.label(reason)
   if reason then print(format("%s : auto-refresh arrêté (%s).", TITLE, reason)) end
 end
 
-local function ahFrame(name)
+function auto.ahFrame(name)
   local ah = AuctionHouseFrame
   local f = ah and ah[name]
   if f and f.IsShown and f:IsShown() then return f end
 end
 
 -- quelque chose est en train d'être acheté : on arrête
-local function autoBuying()
+function auto.buying()
   local ah = AuctionHouseFrame
   if not ah then return end
   if ah.BuyDialog and ah.BuyDialog:IsShown() then return "confirmation d'achat" end
-  local c = ahFrame("CommoditiesBuyFrame")
+  local c = auto.ahFrame("CommoditiesBuyFrame")
   local box = c and c.BuyDisplay and c.BuyDisplay.QuantityInput and c.BuyDisplay.QuantityInput.InputBox
   if box and box.HasFocus and box:HasFocus() then return "quantité" end
-  local it = ahFrame("ItemBuyFrame")
+  local it = auto.ahFrame("ItemBuyFrame")
   local bo = it and it.BuyoutFrame and it.BuyoutFrame.BuyoutButton
   if bo and bo.IsEnabled and bo:IsEnabled() then return "annonce sélectionnée" end
   if buy.pending or buy.quote then return "achat en cours" end
 end
 
 -- accroche une seule fois les actions d'achat de l'HV : la moindre touche arrête l'auto-refresh
-local function autoHooks()
+function auto.hooks()
   if auto.hooked or not AuctionHouseFrame then return end
   auto.hooked = true
   local function hook(obj, script, reason, userOnly)
     if obj and obj.HookScript then
       pcall(obj.HookScript, obj, script, function(_, user)
-        if not userOnly or user then autoStop(reason) end
+        if not userOnly or user then auto.stop(reason) end
       end)
     end
   end
@@ -2700,10 +2839,10 @@ local function autoHooks()
 end
 
 -- rafraîchit la page affichée avec le bouton « actualiser » de l'HV elle-même
-local function autoRefresh()
+function auto.refresh()
   if AHC and AHC.IsThrottledMessageSystemReady and not AHC.IsThrottledMessageSystemReady() then return false end
   for _, name in ipairs({ "CommoditiesBuyFrame", "ItemBuyFrame", "BrowseResultsFrame" }) do
-    local f = ahFrame(name)
+    local f = auto.ahFrame(name)
     local rb = f and f.ItemList and f.ItemList.RefreshFrame and f.ItemList.RefreshFrame.RefreshButton
     if rb then
       if rb.IsEnabled and not rb:IsEnabled() then return false end
@@ -2714,18 +2853,18 @@ local function autoRefresh()
   return true -- onglet Vendre / Enchères : rien à rafraîchir, on réessaie au prochain tour
 end
 
-local function autoToggle()
-  if auto.on then autoStop() autoLabel() return end
-  autoHooks()
+function auto.toggle()
+  if auto.on then auto.stop() auto.label() return end
+  auto.hooks()
   auto.on = true
-  auto.next = GetTime() + (initSaved().autoPeriod or AUTO_PERIOD)
-  autoLabel()
+  auto.next = GetTime() + (initSaved().autoPeriod or auto.PERIOD)
+  auto.label()
 end
 
-local function autoOpen()
+function auto.open()
   if not AuctionHouseFrame then return end
   if not auto.btn then
-    local b = button(AuctionHouseFrame, "Auto-refresh : OFF", 190, 22, autoToggle)
+    local b = button(AuctionHouseFrame, "Auto-refresh : OFF", 190, 22, auto.toggle)
     _G.BZTerminalAutoRefresh = b
     b:SetPoint("TOPRIGHT", AuctionHouseFrame, "BOTTOMRIGHT", 0, -2)
     local acc = 0
@@ -2734,18 +2873,125 @@ local function autoOpen()
       if acc < 0.1 then return end
       acc = 0
       if not auto.on then return end
-      local why = autoBuying()
-      if why then autoStop(why) return end
-      if GetTime() >= (auto.next or 0) and autoRefresh() then
-        auto.next = GetTime() + (initSaved().autoPeriod or AUTO_PERIOD)
+      local why = auto.buying()
+      if why then auto.stop(why) return end
+      if GetTime() >= (auto.next or 0) and auto.refresh() then
+        auto.next = GetTime() + (initSaved().autoPeriod or auto.PERIOD)
       end
-      autoLabel()
+      auto.label()
     end)
     auto.btn = b
   end
   auto.on = false
   auto.btn:Show()
-  autoLabel()
+  auto.label()
+end
+
+-- ===================================================================== suivi des achats pour la revente
+-- Bouton « Suivi revente » sous l'HV, éteint à chaque ouverture : tu l'allumes avant les achats à suivre.
+-- Composants : prix total donné par le serveur avant la confirmation. Objets : on mesure l'or dépensé.
+local track = { on = false, auctions = {}, nAuc = 0 }
+
+function track.label()
+  local b = track.btn
+  if b then b:SetText(track.on and (GREEN .. "Suivi revente : ON|r") or "Suivi revente : OFF") end
+end
+
+function track.set(on)
+  track.on = on and true or false
+  if not track.on then track.pend = nil end
+  track.label()
+end
+
+function track.log(id, qty, total)
+  local f = FL.add(id, qty, total)
+  if not f then return end
+  local unit = total / qty
+  print(format("%s : suivi revente, %d x %s à %s → revends au moins à %s%s|r (stock suivi : %d)", TITLE, qty,
+               coloredName(id), money(unit), GREEN, money(FL.breakEven(unit)), f.qty))
+  if main and main:IsShown() and main.tab == "flip" then refreshList(true) end
+end
+
+-- annonces d'objets vues dans l'HV : pour savoir quel objet (et combien) un achat par numéro d'annonce concerne
+function track.auctionsOf(key)
+  if not (AHC.GetNumItemSearchResults and AHC.GetItemSearchResultInfo) or type(key) ~= "table" then return end
+  if track.nAuc > 3000 then track.auctions, track.nAuc = {}, 0 end
+  for i = 1, AHC.GetNumItemSearchResults(key) or 0 do
+    local r = AHC.GetItemSearchResultInfo(key, i)
+    if r and r.auctionID and not track.auctions[r.auctionID] then
+      track.auctions[r.auctionID] = { id = key.itemID, buyout = r.buyoutAmount, qty = r.quantity or 1 }
+      track.nAuc = track.nAuc + 1
+    end
+  end
+end
+
+if AHC and hooksecurefunc then
+  if AHC.StartCommoditiesPurchase then
+    hooksecurefunc(AHC, "StartCommoditiesPurchase", function(id, q) track.start = { id = id, q = q } end)
+  end
+  if AHC.ConfirmCommoditiesPurchase then
+    hooksecurefunc(AHC, "ConfirmCommoditiesPurchase", function(id, q)
+      if not track.on then return end
+      local s = track.start
+      track.pend = { id = id, q = q, total = s and s.id == id and s.q == q and s.total or nil,
+                     money = GetMoney(), at = GetTime() }
+    end)
+  end
+  if AHC.PlaceBid then
+    hooksecurefunc(AHC, "PlaceBid", function(auctionID, amount)
+      local a = track.on and track.auctions[auctionID]
+      if not (a and a.buyout and amount and amount >= a.buyout) then return end -- enchère : pas suivie
+      track.pend = { id = a.id, q = a.qty, item = true, money = GetMoney(), at = GetTime() }
+    end)
+  end
+end
+
+-- événements de l'HV utiles au suivi (appelé en tête du gestionnaire d'événements plus bas)
+function track.event(event, a, b)
+  if event == "ITEM_SEARCH_RESULTS_UPDATED" then
+    track.auctionsOf(a)
+  elseif event == "COMMODITY_PRICE_UPDATED" then
+    if track.start then track.start.total = b end
+  elseif event == "COMMODITY_PURCHASE_SUCCEEDED" then
+    local p = track.pend
+    if p and not p.item then
+      if p.total then track.log(p.id, p.q, p.total); track.pend = nil
+      else p.waitMoney = true end -- prix total inconnu : on prend l'or dépensé
+    end
+  elseif event == "COMMODITY_PURCHASE_FAILED" then
+    if track.pend and not track.pend.item then track.pend = nil end
+  elseif event == "PLAYER_MONEY" then
+    local p = track.pend
+    if not (p and (p.item or p.waitMoney)) then return end
+    if GetTime() - p.at > 60 then track.pend = nil return end
+    local spent = p.money - GetMoney()
+    if spent > 0 then
+      track.pend = nil
+      track.log(p.id, p.q, spent)
+    end
+  end
+end
+
+function track.open()
+  if not AuctionHouseFrame or not auto.btn then return end
+  if not track.btn then
+    local b = button(AuctionHouseFrame, "Suivi revente : OFF", 160, 22, function() track.set(not track.on) end)
+    _G.BZTerminalTrack = b
+    b:SetPoint("RIGHT", auto.btn, "LEFT", -4, 0)
+    b:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:AddLine("Suivi des achats pour la revente")
+      GameTooltip:AddLine("Allumé : chaque achat (prix immédiat) est noté avec son prix, et tu vois dans l'onglet "
+        .. "« Revente » du terminal à quel prix minimum le revendre (5 % de l'HV compris).", 1, 1, 1, true)
+      GameTooltip:AddLine(GREY .. "S'éteint à chaque fermeture de l'HV : seuls les achats que tu choisis sont suivis.|r",
+                          1, 1, 1, true)
+      GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    track.btn = b
+  end
+  track.btn:Show()
+  track.set(false)
 end
 
 local buyEv = CreateFrame("Frame")
@@ -2753,7 +2999,7 @@ if AHC and AHC.StartCommoditiesPurchase then
   for _, e in ipairs({ "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE",
                        "COMMODITY_PURCHASE_SUCCEEDED", "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_CLOSED",
                        "AUCTION_HOUSE_SHOW", "ITEM_SEARCH_RESULTS_UPDATED",
-                       "ITEM_SEARCH_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_ADDED" }) do
+                       "ITEM_SEARCH_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_ADDED", "PLAYER_MONEY" }) do
     pcall(buyEv.RegisterEvent, buyEv, e)
   end
 end
@@ -2765,6 +3011,8 @@ buyEv:SetScript("OnEvent", function(_, event, a, b)
     local id = type(a) == "table" and a.itemID or a
     if id then snipe.more[id] = 0 end -- nouvelle recherche : on pourra redemander la suite
   end
+  track.event(event, a, b)
+  if event == "PLAYER_MONEY" then return end
   if event == "AUCTION_HOUSE_SHOW" then
     -- l'objet que tu ouvres toi-même dans l'HV (ou via la liste de snipe) : le panneau d'achat le suit
     if AuctionHouseFrame and AuctionHouseFrame.SelectBrowseResult and not snipe.hooked then
@@ -2774,14 +3022,21 @@ buyEv:SetScript("OnEvent", function(_, event, a, b)
       end)
     end
     snipeOpen()
-    autoOpen()
+    auto.open()
+    track.open()
   elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
     if type(a) == "table" then snipeGot(a.itemID, a) end
   elseif event == "AUCTION_HOUSE_CLOSED" then
     if buy.ui then buy.ui.frame:Hide() end
     if snipe.ui then snipe.ui.frame:Hide() end
     buy.pending, buy.quote, snipe.querying = nil, nil, nil
-    autoStop()
+    auto.stop()
+    if track.pend and (track.pend.item or track.pend.waitMoney) then
+      -- achat d'objet pas encore débité : on garde l'attente quelques secondes, le suivi s'éteint après
+      track.on = false; track.label()
+    else
+      track.set(false)
+    end
   elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
     if snipeGot(a) then return end -- recherche du scan : ne change pas le panneau d'achat
     -- réponse tardive ou en double d'une recherche du scan : le panneau d'achat ne change pas d'objet
@@ -2902,6 +3157,8 @@ SlashCmdList.BZTERMINAL = function(msg)
     openMain({ tab = "refuge" })
   elseif cmd:find("^fav") then
     openMain({ tab = "fav" })
+  elseif cmd:find("^revente") or cmd:find("^suivi") then
+    openMain({ tab = "flip" })
   elseif cmd == "farm" or cmd == "gold" then
     BZT_FarmToggle()
   elseif cmd == "minimap" then
@@ -2946,7 +3203,7 @@ SlashCmdList.BZTERMINAL = function(msg)
     local n = tonumber(cmd:match("(%d+)"))
     if n then initSaved().autoPeriod = math.max(2, n) end
     print(format("%s : auto-refresh de l'HV toutes les %d s (/bz auto <secondes> pour changer)", TITLE,
-                 initSaved().autoPeriod or AUTO_PERIOD))
+                 initSaved().autoPeriod or auto.PERIOD))
   elseif cmd == "statut" or cmd == "status" then
     status()
   else
