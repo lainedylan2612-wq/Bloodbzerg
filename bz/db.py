@@ -52,6 +52,11 @@ def connect(path=None):
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
+    # classe / sous-classe de l'objet (API Blizzard) : ajoutées après coup, remplies peu à peu par la collecte
+    cols = {r[1] for r in con.execute("PRAGMA table_info(items)")}
+    for col in ("class_id", "subclass_id"):
+        if col not in cols:
+            con.execute(f"ALTER TABLE items ADD COLUMN {col} INTEGER")
     return con
 
 

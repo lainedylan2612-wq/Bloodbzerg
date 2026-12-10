@@ -42,7 +42,7 @@ def main():
     with con:
         con.executemany("INSERT INTO auction_houses VALUES (?,?,?,?,?)", [
             ("9999-2", 9999, 2, "Alliance", "Démo"), ("9999-6", 9999, 6, "Horde", "Démo")])
-        con.executemany("INSERT INTO items VALUES (?,?,?,?,?)",
+        con.executemany("INSERT INTO items (id, name, quality, icon, fetched_at) VALUES (?,?,?,?,?)",
                         [(i, n, q, None, 0) for i, n, q, _, _ in ITEMS])
 
     now = int(time.time()) // 3600 * 3600

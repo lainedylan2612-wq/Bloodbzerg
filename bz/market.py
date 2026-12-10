@@ -96,6 +96,57 @@ def export_market(con, ah):
             "series": [(r[0], pct(r[1])) for r in rows[-60:]]}
 
 
+# ------------------------------------------------------------------ refuges contre l'inflation
+# Un refuge doit avoir SUIVI le marché, deux semaines d'affilée (chaque semaine compte séparément) :
+# sa hausse sur la semaine >= 60 % de celle du marché (en baisse : pas plus de 40 % pire que lui),
+# et pas plus du double + 5 points (un objet qui s'envole n'est pas un refuge : il peut retomber aussi vite).
+# Niveau d'une semaine = médiane des prix min relevés sur 24 h ; marché = médiane des 300 objets les plus
+# échangés (même mesure). Filtres : vrai marché (>= 50 po échangées / jour), >= 10 pa pièce (sinon le prix
+# avance par paliers de 1 pc), ni gris ni recette / quête / divers, volatilité <= 15 %.
+REFUGE_FOLLOW = 0.6
+REFUGE_MIN_GOLD = 50 * 10000     # or échangé par jour (cuivre)
+REFUGE_MIN_PRICE = 1000          # 10 pa
+REFUGE_MAX_VOL = 0.15
+REFUGE_OVER = 0.05                # marge au-dessus du double de la hausse du marché
+REFUGE_SKIP_CLASSES = (9, 12, 15)  # recette, quête, divers (classes de l'API Blizzard)
+REFUGE_MIN_OBS = 3               # relevés minimum dans chaque fenêtre de 24 h (3 scans/jour au début de la base)
+
+
+def refuges(con, ah, now, current, liq, ana):
+    """({id: hausse sur 14 j}, hausse du marché sur 14 j) ; ({}, None) si pas assez de recul.
+    current = {id: prix min actuel} ; liq = liquidity() ; ana = analyse()."""
+    windows = ((now - 14 * 86400, now - 13 * 86400), (now - 7.5 * 86400, now - 6.5 * 86400), (now - 86400, now + 1))
+    obs = [defaultdict(list) for _ in windows]
+    for iid, ts, mn in con.execute("""SELECT item_id, ts, min_unit FROM item_stats
+                                      WHERE ah_key=? AND ts>=? AND min_unit>0""", (ah, windows[0][0])):
+        for k, (a, b) in enumerate(windows):
+            if a <= ts < b:
+                obs[k][iid].append(mn)
+    lvl = {i: [statistics.median(o[i]) for o in obs] for i in obs[0]
+           if all(len(o.get(i, ())) >= REFUGE_MIN_OBS for o in obs)}
+    sold = {i: (v[1] if v else 0) for i, v in liq.items()}
+    basket = sorted(lvl, key=lambda i: -sold.get(i, 0))[:BASKET]
+    if len(basket) < MIN_BASKET:
+        return {}, None
+    mk = [statistics.median(lvl[i][k + 1] / lvl[i][k] - 1 for i in basket) for k in (0, 1)]
+    skip = {r[0] for r in con.execute("SELECT id FROM items WHERE quality='POOR' OR class_id IN (%s)"
+                                      % ",".join("?" * len(REFUGE_SKIP_CLASSES)), REFUGE_SKIP_CLASSES)}
+    out = {}
+    for iid, (p0, p1, p2) in lvl.items():
+        cur = current.get(iid)
+        if not cur or cur < REFUGE_MIN_PRICE or iid in skip:
+            continue
+        lq, an = liq.get(iid), ana.get(iid)
+        if not lq or lq[1] * cur < REFUGE_MIN_GOLD or not an or an[0] > REFUGE_MAX_VOL:
+            continue
+        weeks = (p1 / p0 - 1, p2 / p1 - 1)
+        # chaque semaine : au moins 60 % de la hausse du marché, au plus le double (+5 points) : suivre, pas s'envoler
+        if all(mk[k] - (1 - REFUGE_FOLLOW) * abs(mk[k]) <= weeks[k] <= mk[k] + abs(mk[k]) + REFUGE_OVER
+               for k in (0, 1)):
+            out[iid] = p2 / p0 - 1
+    return out, (1 + mk[0]) * (1 + mk[1]) - 1
+
+
 # ------------------------------------------------------------------ volatilité, affaires, choc d'offre
 
 SIGMA_FLOOR = 0.05      # volatilité minimale (5 %) : un objet ultra stable ne déclenche pas d'affaire pour 1 pc

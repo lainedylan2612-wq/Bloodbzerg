@@ -130,12 +130,11 @@ local function dealInfo(e)
   if e[6] and e[6] > 0 and e[1] <= e[6] * DEAL_RATIO then return 1, e[6] end
 end
 
--- refuge contre l'inflation : objet liquide et stable, pas en baisse. Testé sur nos données : ces objets
--- montent avec le marché et baissent rarement (5 % ont perdu plus de 5 % en 3 jours, contre 37 % des objets agités).
-local REFUGE_MAX_VOL = 60 -- volatilité max (x1000, soit 6 %)
+-- refuge contre l'inflation : calculé par l'export (bz/market.py refuges) sur 14 jours de prix. L'objet a SUIVI
+-- le marché deux semaines d'affilée (chaque semaine entre 60 % et le double de sa hausse), avec un vrai marché
+-- (>= 50 po échangées / jour), >= 10 pa pièce, ni gris / recette / quête / divers. e[16] = sa hausse sur 14 j (‰).
 local function isRefuge(e)
-  return e and e[1] and e[7] and e[7] >= 2 and e[11] and e[11] <= REFUGE_MAX_VOL and e[13] ~= 2
-         and (not e[6] or e[1] >= e[6] * 0.97) -- pas en train de décrocher sous son prix habituel
+  return e and e[1] and e[16] ~= nil
 end
 
 -- ===================================================================== historique (addon à part)
@@ -1152,19 +1151,18 @@ local function listItems()
   elseif tab == "refuge" then
     local list = {}
     for id, e in pairs(house.items) do
-      if isRefuge(e) then list[#list + 1] = { id = id, gold = (e[8] or 0) / 10 * e[1], vol = e[11] } end
+      if isRefuge(e) then list[#list + 1] = { id = id, gold = (e[8] or 0) / 10 * e[1], ch = e[16] / 10 } end
     end
     -- les plus gros marchés d'abord : on peut y stocker (et revendre) beaucoup sans bouger le prix
     table.sort(list, function(a, b) return a.gold > b.gold end)
     local rows = {}
     for _, r in ipairs(list) do
-      rows[#rows + 1] = { id = r.id, right = priceOf(r.id) .. GREY .. format(" ±%d%%|r", floor(r.vol / 10 + 0.5)) }
+      rows[#rows + 1] = { id = r.id, right = priceOf(r.id) .. GREY .. format(" %+.0f %%/14 j|r", r.ch) }
     end
     addGrouped(out, rows, initSaved().refClosed) -- par type, dans chaque type : les plus gros marchés d'abord
-    local mk = house.market
-    main.count:SetText(#list == 0 and GREY .. "Pas encore assez de données (il faut l'analyse de volatilité).|r"
-      or format("%d refuges : liquides, stables, suivent le marché%s", #list,
-                mk and mk.infl7 and format(" (%+.0f %%/7 j)", mk.infl7) or ""))
+    main.count:SetText(#list == 0 and GREY .. "Aucun objet n'a suivi le marché deux semaines d'affilée en ce moment.|r"
+      or format("%d refuge%s : ont suivi le marché 2 semaines d'affilée%s", #list, #list > 1 and "s" or "",
+                house.refm and format(" (marché %+.0f %%/14 j)", house.refm) or ""))
   elseif tab == "deals" then
     local list, nDrop, nSlide = {}, 0, 0
     for id, e in pairs(house.items) do
@@ -1337,8 +1335,9 @@ function selectItem(id, keepRecent)
   end
   if isRefuge(e) then
     chips[#chips + 1] = "|cff73a6ffRefuge|r"
-    tips[#tips + 1] = { "|cff73a6ffRefuge|r", "Prix stable, objet liquide, au niveau habituel : garder ce stock "
-      .. "protège de l'inflation" .. (mk and mk.infl7 and format(" (marché %+.0f %% sur 7 j).", mk.infl7) or ".") }
+    tips[#tips + 1] = { "|cff73a6ffRefuge|r", format("A suivi le marché deux semaines d'affilée : %+.0f %% en 14 j%s. "
+      .. "Gros marché (au moins 50 po échangées par jour) : garder ce stock protège de l'inflation.", e[16] / 10,
+      house.refm and format(" (marché %+.0f %%)", house.refm) or "") }
   end
   if e and e[14] then
     chips[#chips + 1] = format("%sStock x%.1f / 24 h|r", RED, e[14] / 100)

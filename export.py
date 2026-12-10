@@ -14,7 +14,7 @@ from pathlib import Path
 from bz.api import ROOT
 from bz.db import connect
 from bz.profile import export_profiles
-from bz.market import analyse, export_market
+from bz.market import analyse, export_market, refuges
 
 BUCKETS = 100  # les historiques d'objets sont regroupés en 100 fichiers (id % 100)
 SITE_HISTORY_DAYS = 90
@@ -76,6 +76,8 @@ def export(out: Path, db=None):
         board["prof"] = export_profiles(con, ah, {r["id"] for r in board["rows"]})
         board["ana"] = analyse(con, ah, board["ts"], {r["id"]: r["min"] for r in board["rows"]})
         board["market"] = export_market(con, ah)
+        board["refuge"], board["refm"] = refuges(con, ah, board["ts"], {r["id"]: r["min"] for r in board["rows"]},
+                                                 board["liq"], board["ana"])
         lua_houses.append((h, board, addon_history(con, ah, board["ts"])))
 
     ids = set()
@@ -228,7 +230,7 @@ QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDA
 def write_lua(path: Path, houses, names=None):
     """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h, min habituel 7j,
     liquidité 0-3, ventes/jour x10, % tranches 6 h avec vente, stock moyen,
-    volatilité x1000, référence 48 h, affaire (1 décrochage / 2 baisse), stock vs 24 h x100 si >= x2},
+    volatilité x1000, référence 48 h, affaire (1 décrochage / 2 baisse), stock vs 24 h x100 si >= x2, volatilité de la bande x1000, refuge : hausse sur 14 j en pour mille},
     l'indice du marché (market) et les noms {nom, qualité} pour la recherche.
     L'historique des prix (courbe) est à part : History.lua (voir write_history_lua)."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
@@ -247,7 +249,8 @@ def write_lua(path: Path, houses, names=None):
                       f"hi = {mk['hi']:.1f}, up = {mk['up']:.0f}"
                       + (f", infl14 = {mk['infl14']:.1f}" if mk["infl14"] is not None else "") + " }, ")
         lines.append(f"    [{lua_str(h['key'])}] = {{ name = {lua_str(name)}, faction = {lua_str(faction)}, "
-                     f"ts = {board['ts']}, {market}items = {{")
+                     f"ts = {board['ts']}, {market}"
+                     + (f"refm = {board['refm'] * 100:.1f}, " if board.get("refm") is not None else "") + "items = {")
         min7, liq = board.get("min7", {}), board.get("liq", {})
         for r in board["rows"]:
             vals = [r["min"], r["med"], round(r["med7"]) if r["med7"] else None, r["sold24"], r["min_prev"],
@@ -263,6 +266,10 @@ def write_lua(path: Path, houses, names=None):
                 vals += [round(sigma * 1000), round(ref48) if ref48 else None, kind or None,
                          round(ratio * 100) if ratio and ratio >= 2 else None,
                          round(bsig * 1000) if bsig else None]
+            # refuge (voir bz/market.py refuges) : hausse sur 14 j en pour mille, absent sinon
+            ch = board.get("refuge", {}).get(r["id"])
+            if ch is not None:
+                vals += [None] * (15 - len(vals)) + [round(ch * 1000)]
             while vals and vals[-1] is None:  # pas de « nil » inutiles en fin de liste
                 vals.pop()
             lines.append(f"      [{r['id']}]={{{','.join('nil' if v is None else str(int(v)) for v in vals)}}},")

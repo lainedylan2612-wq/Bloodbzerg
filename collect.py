@@ -84,9 +84,47 @@ def relocalize_items(api, con, ns, budget_s=900):
     log("Noms d'objets traduits.")
 
 
+ITEM_INSERT = ("INSERT OR REPLACE INTO items (id, name, quality, icon, fetched_at, class_id, subclass_id) "
+               "VALUES (?,?,?,?,?,?,?)")
+
+
+def backfill_classes(api, con, ns, budget_s=120):
+    """Classe / sous-classe des objets connus avant l'ajout de ces colonnes (recette, quête, divers…).
+    Quelques milliers par passage ; reprend au passage suivant. -1 = fiche introuvable."""
+    todo = [r[0] for r in con.execute("SELECT id FROM items WHERE class_id IS NULL ORDER BY id")]
+    if not todo:
+        return
+    log(f"Classes d'objets : {len(todo)} à récupérer…")
+    namespaces = [static_namespace(ns), retail_static_namespace(ns)]
+
+    def one(item_id):
+        for sns in namespaces:
+            try:
+                j, _ = api.get(f"/data/wow/item/{item_id}", sns)
+                return ((j.get("item_class") or {}).get("id", -1), (j.get("item_subclass") or {}).get("id", -1), item_id)
+            except urllib.error.HTTPError:
+                continue
+            except Exception:
+                return None  # erreur réseau : on réessaiera
+        return (-1, -1, item_id)
+
+    t0, done = time.time(), 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i in range(0, len(todo), 250):
+            rows = [r for r in pool.map(one, todo[i:i + 250]) if r]
+            with con:
+                con.executemany("UPDATE items SET class_id=?, subclass_id=? WHERE id=?", rows)
+            done += len(rows)
+            if time.time() - t0 > budget_s:
+                log(f"  {done}/{len(todo)} classes, la suite au prochain passage")
+                return
+    log(f"  {done}/{len(todo)} classes récupérées")
+
+
 def fetch_items(api, con, ns):
-    """Récupère nom / qualité / icône des objets encore inconnus (repli sur le catalogue retail)."""
+    """Récupère nom / qualité / icône / classe des objets encore inconnus (repli sur le catalogue retail)."""
     relocalize_items(api, con, ns)
+    backfill_classes(api, con, ns)
     missing = [r[0] for r in con.execute(
         "SELECT DISTINCT item_id FROM live_auctions WHERE item_id NOT IN (SELECT id FROM items)")]
     if not missing:
@@ -113,8 +151,9 @@ def fetch_items(api, con, ns):
                 icon = next((a["value"] for a in m.get("assets", []) if a.get("key") == "icon"), None)
             except urllib.error.HTTPError:
                 pass
-            return (item_id, j.get("name"), (j.get("quality") or {}).get("type"), icon, int(time.time()))
-        return (item_id, f"Objet #{item_id}", None, None, int(time.time()))
+            return (item_id, j.get("name"), (j.get("quality") or {}).get("type"), icon, int(time.time()),
+                    (j.get("item_class") or {}).get("id", -1), (j.get("item_subclass") or {}).get("id", -1))
+        return (item_id, f"Objet #{item_id}", None, None, int(time.time()), -1, -1)
 
     done = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -126,12 +165,12 @@ def fetch_items(api, con, ns):
             batch.append(row)
             if len(batch) >= 250:
                 with con:
-                    con.executemany("INSERT OR REPLACE INTO items VALUES (?,?,?,?,?)", batch)
+                    con.executemany(ITEM_INSERT, batch)
                 batch = []
                 log(f"  {done}/{len(missing)} objets")
         if batch:
             with con:
-                con.executemany("INSERT OR REPLACE INTO items VALUES (?,?,?,?,?)", batch)
+                con.executemany(ITEM_INSERT, batch)
     log("Fiches objets à jour.")
 
 
