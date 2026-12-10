@@ -230,7 +230,8 @@ function FL.add(id, qty, total)
 end
 
 -- tu as revendu (ou retiré) `qty` unités : le stock baisse, le prix moyen des restantes ne change pas
-function FL.sold(id, qty)
+-- unit / gain : prix de vente unitaire et gain net (connus quand la vente vient d'un courrier de l'HV)
+function FL.sold(id, qty, unit, gain)
   local f = FL.of(id)
   if not f then return end
   qty = math.min(qty or f.qty, f.qty)
@@ -238,7 +239,7 @@ function FL.sold(id, qty)
   local avg = FL.avg(f)
   f.qty = f.qty - qty
   f.cost = f.qty > 0 and avg * f.qty or 0
-  table.insert(f.log, { t = time(), q = qty, sold = true })
+  table.insert(f.log, { t = time(), q = qty, sold = true, u = unit, g = gain })
   while #f.log > 30 do table.remove(f.log, 1) end
   if f.qty <= 0 then initSaved().flip[id] = nil end
 end
@@ -261,9 +262,17 @@ function FL.tooltip(tooltip, id)
     if n > 4 then break end
     local d = date("*t", l.t)
     tooltip:AddDoubleLine(GREY .. format("%02d/%02d %02dh%02d", d.day, d.month, d.hour, d.min) .. "|r",
-                          GREY .. (l.sold and format("vendu %d", l.q) or format("acheté %d x %s", l.q, money(l.u))) .. "|r",
+                          GREY .. (l.sold and (l.u and format("vendu %d x %s ", l.q, money(l.u)) .. FL.signed(l.g)
+                                                   or format("vendu %d", l.q))
+                                   or format("acheté %d x %s", l.q, money(l.u))) .. "|r",
                           1, 1, 1, 1, 1, 1)
   end
+end
+
+-- gain (vert, +) ou perte (rouge, -)
+function FL.signed(c)
+  if not c then return "" end
+  return c < 0 and (RED .. "-" .. money(-c) .. "|r") or (GREEN .. "+" .. money(c) .. "|r")
 end
 
 -- ===================================================================== infobulle
@@ -981,8 +990,10 @@ local function listItems()
     end
     table.sort(rows, function(a, b) return a.t > b.t end) -- derniers achats en haut
     for _, r in ipairs(rows) do out[#out + 1] = r end
-    main.count:SetText(n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » sous l'HV avant d'acheter.|r"
-      or format("%d objet%s · investi %s %s· clic droit : vendu|r", n, n > 1 and "s" or "", money(invested), GREY))
+    local profit = initSaved().flipProfit
+    main.count:SetText((n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » sous l'HV.|r"
+      or format("%d objet%s · investi %s", n, n > 1 and "s" or "", money(invested)))
+      .. (profit and (" · gain réalisé " .. FL.signed(profit)) or ""))
   elseif tab == "refuge" then
     local list = {}
     for id, e in pairs(house.items) do
@@ -2993,6 +3004,62 @@ function track.open()
   track.btn:Show()
   track.set(false)
 end
+
+-- ===================================================================== ventes lues dans la boîte aux lettres
+-- Chaque vente à l'HV envoie un courrier « Vente réussie » avec sa facture : objet, quantité, prix, commission.
+-- À l'ouverture de la boîte, les factures des objets suivis sont comptées une seule fois (même si le
+-- courrier reste dans la boîte) : le stock suivi baisse et le gain réel est noté.
+function FL.sale(id, q, total, cut)
+  local f = FL.of(id)
+  if not f or q <= 0 then return end
+  local n = math.min(q, f.qty)
+  local avg = FL.avg(f)
+  local gain = (total - cut) * n / q - avg * n -- ce que tu touches, moins ce que ces unités t'ont coûté
+  local s = initSaved()
+  s.flipProfit = (s.flipProfit or 0) + gain
+  FL.sold(id, n, total / q, gain)
+  print(format("%s : vente suivie, %d x %s à %s → gain %s (stock suivi restant : %d)", TITLE, n, coloredName(id),
+               money(total / q), FL.signed(gain), FL.of(id) and FL.of(id).qty or 0))
+end
+
+function FL.scanMail()
+  if not (GetInboxNumItems and GetInboxHeaderInfo and GetInboxInvoiceInfo) then return end
+  local s = initSaved()
+  local byName = {}
+  for id, f in pairs(s.flip) do
+    local n = f.qty and f.qty > 0 and nameOf(id)
+    if n then byName[n] = id end
+  end
+  if not next(byName) then return end
+  s.flipSeen = s.flipSeen or {}
+  local seen, now, changed, dup = s.flipSeen, time(), false, {}
+  for i = 1, GetInboxNumItems() or 0 do
+    local daysLeft = select(7, GetInboxHeaderInfo(i))
+    local typ, itemName, _, bid, _, _, cut, _, _, _, count = GetInboxInvoiceInfo(i)
+    local id = typ == "seller" and itemName and byName[itemName]
+    if id and bid and bid > 0 and daysLeft then
+      -- une facture = objet + quantité + prix + date d'expiration du courrier (stable, à 5 min près)
+      -- + son rang parmi les factures identiques (deux ventes pareilles en même temps comptent deux fois)
+      local slot = floor((now + daysLeft * 86400) / 300)
+      local base = format("%s|%d|%d|%d", itemName, count or 1, bid, slot)
+      dup[base] = (dup[base] or 0) + 1
+      local function k(sl) return format("%s|%d|%d|%d#%d", itemName, count or 1, bid, sl, dup[base]) end
+      if not (seen[k(slot)] or seen[k(slot - 1)] or seen[k(slot + 1)]) then
+        seen[k(slot)] = now
+        FL.sale(id, count or 1, bid, cut or 0)
+        changed = true
+      end
+    end
+  end
+  for k, t in pairs(seen) do
+    if now - t > 32 * 86400 then seen[k] = nil end -- les courriers expirent après 30 jours
+  end
+  if changed and main and main:IsShown() and main.tab == "flip" then refreshList(true) end
+end
+
+FL.mail = CreateFrame("Frame")
+for _, e in ipairs({ "MAIL_SHOW", "MAIL_INBOX_UPDATE" }) do pcall(FL.mail.RegisterEvent, FL.mail, e) end
+FL.mail:SetScript("OnEvent", function() FL.scanMail() end)
 
 local buyEv = CreateFrame("Frame")
 if AHC and AHC.StartCommoditiesPurchase then
