@@ -1509,7 +1509,7 @@ local function createMain()
     GameTooltip:AddLine("Blizzard publie un scan par heure (vers hh:18) ; il arrive sur ton PC dans la demi-heure "
       .. "qui suit, mais le jeu ne le lit "
       .. "qu'au rechargement de l'interface (comme /reload).", 1, 1, 1, true)
-    GameTooltip:AddLine(GREY .. "Le bouton s'allume quand le scan affiché a plus de 70 min : le suivant "
+    GameTooltip:AddLine(GREY .. "Le bouton n'apparaît que quand le scan affiché a plus de 70 min : le suivant "
       .. "est alors très probablement disponible.|r", 1, 1, 1, true)
     GameTooltip:Show()
   end)
@@ -1825,12 +1825,14 @@ local function createMain()
   -- en-tête droit : marché + âge des données (mis à jour toutes les 10 s) ; Recharger en orange si > 20 min
   local function header()
     local mk = house.market
-    local age = time() - house.ts
+    -- un scan par heure (vers hh:18) : au-delà de 70 min, le suivant est très probablement sur le PC
+    local due = time() - house.ts > 70 * 60
     f.fresh:SetText((mk and mk.infl7 and format("%sMarché %+.0f %% / 7 j|r   ", mk.infl7 >= 0 and AMBER or GREEN, mk.infl7) or "")
-      .. (age > 70 * 60 and AMBER or GREY) .. format("scan de %s · il y a %s", date("%Hh%M", house.ts), ageText(house.ts))
-      -- un scan par heure : le suivant est attendu 1 h après celui affiché (puis jusqu'à ~30 min pour arriver)
-      .. (age <= 70 * 60 and format(" · prochain vers %s", date("%Hh%M", house.ts + 3600)) or " · nouveau scan probablement là") .. "|r")
-    f.reload:SetText(age > 70 * 60 and (AMBER .. "Recharger|r") or "Recharger")
+      .. (due and AMBER or GREY) .. "Scan il y a " .. ageText(house.ts) .. "|r")
+    f.reload:SetShown(due)
+    f.fresh:ClearAllPoints()
+    if due then f.fresh:SetPoint("RIGHT", f.reload, "LEFT", -10, 0)
+    else f.fresh:SetPoint("TOPRIGHT", f, "TOPRIGHT", -34, -14) end
   end
   f:SetScript("OnShow", header)
   local tick = 0
