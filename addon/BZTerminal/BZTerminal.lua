@@ -219,6 +219,14 @@ end
 
 function FL.avg(f) return f.cost / f.qty end
 
+-- gain net si tout le stock suivi était vendu au prix min du dernier scan (après les 5 % de l'HV) ;
+-- nil si l'objet n'est pas en vente en ce moment
+function FL.nowGain(id, f)
+  local e = entry(id)
+  if not (e and e[1]) then return nil end
+  return e[1] * AH_CUT * f.qty - f.cost
+end
+
 -- archive des ventes suivies : { {t = date, id, q = quantité, b = prix d'achat u., s = prix de vente u., g = gain net}, ... }
 function FL.archive()
   local s = initSaved()
@@ -261,6 +269,9 @@ function FL.tooltip(tooltip, id)
   tooltip:AddDoubleLine(AMBER .. "Achat-revente|r", format("%d en stock", f.qty), 1, 1, 1, 1, 1, 1)
   tooltip:AddDoubleLine("Prix d'achat moyen", money(avg), 1, 1, 1, 1, 1, 1)
   tooltip:AddDoubleLine("Revendre au moins à", GREEN .. money(FL.breakEven(avg)) .. "|r", 1, 1, 1, 1, 1, 1)
+  local now, e = FL.nowGain(id, f), entry(id)
+  tooltip:AddDoubleLine("Si vendu au dernier scan" .. (e and e[1] and (" (" .. money(e[1]) .. ")") or ""),
+                        now and (FL.signed(now) .. " " .. FL.pct(now, f.cost)) or GREY .. "pas en vente|r", 1, 1, 1, 1, 1, 1)
   tooltip:AddDoubleLine(GREY .. "+10 % / +20 % de gain|r",
                         GREY .. money(FL.breakEven(avg * 1.1)) .. " / " .. money(FL.breakEven(avg * 1.2)) .. "|r", 1, 1, 1, 1, 1, 1)
   local n = 0
@@ -1018,20 +1029,28 @@ local function listItems()
     main.count:SetText(total == 0 and GREY .. "Aucun favori : clic droit sur un objet pour l'ajouter.|r"
                        or total .. " favori" .. (total > 1 and "s" or "") .. GREY .. " · clic sur une catégorie pour la replier|r")
   elseif tab == "flip" then
-    local rows, invested, n = {}, 0, 0
+    local rows, invested, n, potGain, potCost = {}, 0, 0, 0, 0
     for id, f in pairs(initSaved().flip) do
       if f.qty and f.qty > 0 then
-        local avg = FL.avg(f)
-        local be = FL.breakEven(avg)
-        local e = entry(id)
-        -- vert : le prix actuel de l'HV couvre ton prix d'achat + les 5 % ; rouge : tu vendrais à perte
-        local col = e and e[1] and (e[1] >= be and GREEN or RED) or GREY
-        rows[#rows + 1] = { id = id, t = f.log[#f.log] and f.log[#f.log].t or 0,
-                            right = format("%d x  %smin %s|r", f.qty, col, money(be)) }
+        -- gain si tout le stock était vendu au prix min du dernier scan (après les 5 % de l'HV)
+        local gain = FL.nowGain(id, f)
+        local right
+        if gain then
+          right = format("%dx  %s %s", f.qty, FL.signed(gain), FL.pct(gain, f.cost))
+          potGain, potCost = potGain + gain, potCost + f.cost
+        else
+          right = format("%dx  %spas en vente|r", f.qty, GREY)
+        end
+        rows[#rows + 1] = { id = id, gain = gain, right = right }
         invested, n = invested + f.cost, n + 1
       end
     end
-    table.sort(rows, function(a, b) return a.t > b.t end) -- derniers achats en haut
+    -- les plus gros gains en haut, les pertes en bas, les objets pas en vente à la fin
+    table.sort(rows, function(a, b)
+      if (a.gain ~= nil) ~= (b.gain ~= nil) then return a.gain ~= nil end
+      if a.gain and b.gain and a.gain ~= b.gain then return a.gain > b.gain end
+      return a.id < b.id
+    end)
     local total, nSales = 0, 0
     for _, a in ipairs(FL.archive()) do total, nSales = total + a.g, nSales + 1 end
     -- première ligne : ouvre l'archive de tous les gains
@@ -1041,7 +1060,8 @@ local function listItems()
     out[2] = { action = function() FL.manualPrompt() end, text = AMBER .. "+ Ajouter un achat fait sans le suivi|r" }
     for _, r in ipairs(rows) do out[#out + 1] = r end
     main.count:SetText(n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » au-dessus de l'HV.|r"
-      or format("%d objet%s · investi %s", n, n > 1 and "s" or "", money(invested)))
+      or format("%d objet%s · investi %s · si vendu : %s %s", n, n > 1 and "s" or "", money(invested),
+                FL.signed(potGain), FL.pct(potGain, potCost)))
   elseif tab == "refuge" then
     local list = {}
     for id, e in pairs(house.items) do
