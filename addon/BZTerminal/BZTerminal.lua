@@ -204,7 +204,7 @@ end
 -- ===================================================================== achat-revente (achats suivis)
 -- saved.flip[id] = { qty = unités encore à revendre, cost = ce qu'elles t'ont coûté au total,
 --                    log = { {t = date, q = quantité, u = prix unitaire, sold = true si c'est une vente}, ... } }
--- Seuls les achats faits pendant que le suivi est ALLUMÉ (bouton sous l'HV) sont enregistrés.
+-- Seuls les achats faits pendant que le suivi est ALLUMÉ (bouton au-dessus de l'HV) sont enregistrés.
 
 local FL = {}
 
@@ -991,7 +991,7 @@ local function listItems()
     table.sort(rows, function(a, b) return a.t > b.t end) -- derniers achats en haut
     for _, r in ipairs(rows) do out[#out + 1] = r end
     local profit = initSaved().flipProfit
-    main.count:SetText((n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » sous l'HV.|r"
+    main.count:SetText((n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » au-dessus de l'HV.|r"
       or format("%d objet%s · investi %s", n, n > 1 and "s" or "", money(invested)))
       .. (profit and (" · gain réalisé " .. FL.signed(profit)) or ""))
   elseif tab == "refuge" then
@@ -1447,7 +1447,7 @@ local function createMain()
   f.tabs.flip:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Achat-revente")
-    GameTooltip:AddLine("Les achats faits pendant que « Suivi revente » est allumé (bouton sous l'HV), "
+    GameTooltip:AddLine("Les achats faits pendant que « Suivi revente » est allumé (bouton au-dessus de l'HV), "
       .. "avec le prix minimum de revente pour couvrir ton prix d'achat et les 5 % de l'HV.", 1, 1, 1, true)
     GameTooltip:AddLine(GREY .. "Vert : le prix actuel de l'HV te fait gagner. Rouge : tu vendrais à perte.\n"
       .. "Clic droit sur un objet quand tu l'as revendu.|r", 1, 1, 1, true)
@@ -2778,7 +2778,7 @@ local function snipeOpen()
 end
 
 -- ===================================================================== auto-refresh de la page HV
--- Bouton sous l'HV : rafraîchit toutes les N s la page affichée (liste de recherche, objet, composant).
+-- Bouton au-dessus de l'HV : rafraîchit toutes les N s la page affichée (liste de recherche, objet, composant).
 -- Il s'ARRÊTE dès que tu touches à un achat : quantité tapée ou cliquée, ligne d'annonce
 -- sélectionnée, fenêtre de confirmation, ou achat en cours dans le panneau BZ.
 local auto = { on = false, PERIOD = 5 }
@@ -2877,7 +2877,8 @@ function auto.open()
   if not auto.btn then
     local b = button(AuctionHouseFrame, "Auto-refresh : OFF", 190, 22, auto.toggle)
     _G.BZTerminalAutoRefresh = b
-    b:SetPoint("TOPRIGHT", AuctionHouseFrame, "BOTTOMRIGHT", 0, -2)
+    -- au-dessus de l'HV, en haut à droite (en bas, les onglets d'Auctionator et d'autres addons le cachaient)
+    b:SetPoint("BOTTOMRIGHT", AuctionHouseFrame, "TOPRIGHT", 0, 2)
     local acc = 0
     b:SetScript("OnUpdate", function(_, dt)
       acc = acc + dt
@@ -2899,7 +2900,7 @@ function auto.open()
 end
 
 -- ===================================================================== suivi des achats pour la revente
--- Bouton « Suivi revente » sous l'HV, éteint à chaque ouverture : tu l'allumes avant les achats à suivre.
+-- Bouton « Suivi revente » au-dessus de l'HV, éteint à chaque ouverture : tu l'allumes avant les achats à suivre.
 -- Composants : prix total donné par le serveur avant la confirmation. Objets : on mesure l'or dépensé.
 local track = { on = false, auctions = {}, nAuc = 0 }
 
