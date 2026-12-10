@@ -403,9 +403,9 @@ end
 local function pointText(p, now)
   -- l'heure est toujours affichée au survol, quelle que soit la période du graphique
   local s = now and "Maintenant" or dayLabel(p.t, true)
-  if p.stock then s = s .. GREY .. format("  ·  stock %s|r", BreakUpLargeNumbers and BreakUpLargeNumbers(p.stock) or p.stock) end
+  if p.stock then s = s .. GREY .. format(" · stock %s|r", BreakUpLargeNumbers and BreakUpLargeNumbers(p.stock) or p.stock) end
   if p.bu and p.bd then
-    local tag = p.min < p.bd and (GREEN .. "  sous la zone|r") or p.min > p.bu and (RED .. "  au-dessus|r") or ""
+    local tag = p.min < p.bd and (GREEN .. " · sous la zone|r") or p.min > p.bu and (RED .. " · au-dessus|r") or ""
     s = s .. tag
   end
   return s
@@ -457,11 +457,18 @@ local function createChart(parent, w, h)
   end
 
   local legend = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  -- légende à gauche (courte) et texte du point survolé à droite : chacun sa zone, jamais de chevauchement
   legend:SetPoint("BOTTOMLEFT", c, "TOPLEFT", 0, 5)
+  legend:SetWidth(w * 0.36)
+  legend:SetJustifyH("LEFT")
+  legend:SetWordWrap(false)
   ch.legend = legend
   ch.axis[#ch.axis + 1] = legend
   ch.info = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ch.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
+  ch.info:SetWidth(w * 0.64 - 6)
+  ch.info:SetJustifyH("RIGHT")
+  ch.info:SetWordWrap(false)
   ch.empty = c:CreateFontString(nil, "OVERLAY", "GameFontDisable")
   ch.empty:SetPoint("CENTER")
   -- échelle des barres de stock (à droite, en haut de la zone des barres)
@@ -683,8 +690,8 @@ local function renderChart(ch, pts, days, sigma)
   if span > 31 then sigma = nil end
   local smax = 0
   for _, p in ipairs(view) do if p.stock and p.stock > smax then smax = p.stock end end
-  ch.legend:SetText(AMBER .. "—|r prix min" .. (sigma and "      |TInterface\\Buttons\\WHITE8X8:9:9:0:0:8:8:0:8:0:8:110:110:110|t zone normale" or "")
-    .. (smax > 0 and "      |TInterface\\Buttons\\WHITE8X8:9:9:0:0:8:8:0:8:0:8:90:130:200|t stock en vente" or ""))
+  ch.legend:SetText(AMBER .. "—|r prix" .. (sigma and "   |TInterface\\Buttons\\WHITE8X8:8:8:0:0:8:8:0:8:0:8:110:110:110|t zone" or "")
+    .. (smax > 0 and "   |TInterface\\Buttons\\WHITE8X8:8:8:0:0:8:8:0:8:0:8:90:130:200|t stock" or ""))
   if sigma then addBands(view, sigma) else
     for _, p in ipairs(view) do p.bu, p.bd = nil, nil end
   end
@@ -700,7 +707,8 @@ local function renderChart(ch, pts, days, sigma)
   ch.sy = function(v) return (v - lo) / (hi - lo) * ch.h end
 
   for i, label in ipairs(ch.ylabels) do
-    label:SetText(money(floor(lo + (hi - lo) * (i - 1) / 2 + 0.5)))
+    -- seulement le bas et le haut de l'échelle (le prix du milieu n'apportait rien et encombrait)
+    label:SetText(i == 2 and "" or money(floor(lo + (hi - lo) * (i - 1) / 2 + 0.5)))
   end
   drawDays(ch, t0, t1)
 
