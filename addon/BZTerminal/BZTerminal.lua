@@ -1408,6 +1408,58 @@ local function button(parent, text, w, h, onClick)
   return b
 end
 
+-- poignée en bas à droite : tirer agrandit / rétrécit toute la fenêtre (mise à l'échelle, 60 % à 180 %).
+-- Le coin haut-gauche reste en place ; la taille est gardée dans saved[key] et la position dans saved[posKey].
+local function addSizeGrip(f, key, posKey)
+  local s = initSaved()
+  if s[key] then f:SetScale(s[key]) end
+  local g = CreateFrame("Button", nil, f)
+  g:SetSize(16, 16)
+  g:SetPoint("BOTTOMRIGHT", -3, 3)
+  g:SetFrameLevel((f:GetFrameLevel() or 1) + 10)
+  g:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+  g:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+  g:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+  local drag
+  local function cursorX() return GetCursorPosition() / UIParent:GetEffectiveScale() end
+  g:SetScript("OnMouseDown", function()
+    drag = { x = cursorX(), scale = f:GetScale(), w = f:GetWidth() * f:GetScale() }
+  end)
+  g:SetScript("OnMouseUp", function() drag = nil end)
+  g:SetScript("OnUpdate", function()
+    if not drag then return end
+    local old = f:GetScale()
+    local new = math.max(0.6, math.min(1.8, drag.scale * (drag.w + cursorX() - drag.x) / drag.w))
+    if math.abs(new - old) < 0.005 then return end
+    local left, top = f:GetLeft(), f:GetTop()
+    f:SetScale(new)
+    if left and top then -- garde le coin haut-gauche au même endroit de l'écran
+      f:ClearAllPoints()
+      f:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left * old / new, top * old / new)
+      if posKey then s[posKey] = { "TOPLEFT", "BOTTOMLEFT", left * old / new, top * old / new } end
+    end
+    s[key] = new
+  end)
+  g:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Tirer pour agrandir ou rétrécir")
+    GameTooltip:AddLine(GREY .. "Double-clic : taille normale|r", 1, 1, 1)
+    GameTooltip:Show()
+  end)
+  g:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  g:SetScript("OnDoubleClick", function()
+    local old, left, top = f:GetScale(), f:GetLeft(), f:GetTop()
+    f:SetScale(1)
+    s[key] = nil
+    if left and top then
+      f:ClearAllPoints()
+      f:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left * old, top * old)
+      if posKey then s[posKey] = { "TOPLEFT", "BOTTOMLEFT", left * old, top * old } end
+    end
+  end)
+  return g
+end
+
 local function createMain()
   initSaved()
   local f = CreateFrame("Frame", "BZTerminalMain", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
@@ -1434,6 +1486,7 @@ local function createMain()
     f:SetBackdropBorderColor(1, 0.63, 0.16, 0.9)
   end
   tinsert(UISpecialFrames, "BZTerminalMain") -- Échap ferme la fenêtre
+  addSizeGrip(f, "scale", "pos")
   CreateFrame("Button", nil, f, "UIPanelCloseButton"):SetPoint("TOPRIGHT", 2, 2)
 
   local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
@@ -3313,6 +3366,7 @@ function FL.gainsToggle()
       f:SetBackdropBorderColor(1, 0.63, 0.16, 0.9)
     end
     tinsert(UISpecialFrames, "BZTerminalGains") -- Échap ferme
+    addSizeGrip(f, "gainsScale")
     CreateFrame("Button", nil, f, "UIPanelCloseButton"):SetPoint("TOPRIGHT", 2, 2)
     local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 14, -12)
