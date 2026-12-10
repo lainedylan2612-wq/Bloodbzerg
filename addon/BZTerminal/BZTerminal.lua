@@ -143,11 +143,12 @@ local function parseHistory(h, id)
   local s = h.hist and h.hist[id]
   if not s then return nil end
   local pts = {}
-  for seg in s:gmatch("[^;]+") do -- "age:min:med" (med facultatif)
-    local age, mn, med = seg:match("^(%w+):(%w+):?(%w*)")
+  for seg in s:gmatch("[^;]+") do -- "age:min:med:stock" (med et stock facultatifs)
+    local age, mn, med, stock = seg:match("^(%w+):(%w+):?(%w*):?(%w*)")
     if age then
       local m = tonumber(mn, 36)
-      pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m }
+      pts[#pts + 1] = { t = h.ts - tonumber(age, 36) * 3600, min = m, med = med ~= "" and tonumber(med, 36) or m,
+                        stock = stock ~= "" and tonumber(stock, 36) or nil }
     end
   end
   return pts
@@ -381,6 +382,7 @@ end
 local function pointText(p, now)
   -- l'heure est toujours affichée au survol, quelle que soit la période du graphique
   local s = now and "Maintenant" or dayLabel(p.t, true)
+  if p.stock then s = s .. GREY .. format("  ·  stock %s|r", BreakUpLargeNumbers and BreakUpLargeNumbers(p.stock) or p.stock) end
   if p.bu and p.bd then
     local tag = p.min < p.bd and (GREEN .. "  sous la zone|r") or p.min > p.bu and (RED .. "  au-dessus|r") or ""
     s = s .. tag
@@ -405,7 +407,7 @@ local function hidePool(ch, pool)
 end
 
 local function createChart(parent, w, h)
-  local ch = { w = w, h = h, lines = {}, fills = {}, vgrid = {}, vlabels = {}, ylabels = {}, axis = {} }
+  local ch = { w = w, h = h, lines = {}, fills = {}, vgrid = {}, vlabels = {}, ylabels = {}, axis = {}, bars = {} }
   -- conteneur pour tout masquer d'un coup (courbe + étiquettes hors du cadre)
   local wrap = CreateFrame("Frame", nil, parent)
   wrap:SetAllPoints(parent)
@@ -441,6 +443,9 @@ local function createChart(parent, w, h)
   ch.info:SetPoint("BOTTOMRIGHT", c, "TOPRIGHT", 0, 5)
   ch.empty = c:CreateFontString(nil, "OVERLAY", "GameFontDisable")
   ch.empty:SetPoint("CENTER")
+  -- échelle des barres de stock (à droite, en haut de la zone des barres)
+  ch.stockMax = parent:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  ch.stockMax:SetJustifyH("RIGHT")
 
   ch.cursor = c:CreateTexture(nil, "OVERLAY") -- repère vertical au survol
   ch.cursor:SetColorTexture(1, 1, 1, 0.25)
@@ -630,7 +635,8 @@ end
 -- dessine les `days` derniers jours ; renvoie la variation du prix min sur la période
 local function renderChart(ch, pts, days, sigma)
   -- days = 0 : tout l'historique
-  hidePool(ch, "lines"); hidePool(ch, "fills"); hidePool(ch, "vgrid"); hidePool(ch, "vlabels")
+  hidePool(ch, "lines"); hidePool(ch, "fills"); hidePool(ch, "vgrid"); hidePool(ch, "vlabels"); hidePool(ch, "bars")
+  ch.stockMax:Hide()
   ch.cursor:Hide()
   ch.dot:Hide()
   ch.hideBand()
@@ -654,7 +660,10 @@ local function renderChart(ch, pts, days, sigma)
   local span = (view[#view].t - view[1].t) / 86400
   ch.hourly = span <= 10
   if span > 31 then sigma = nil end
-  ch.legend:SetText(AMBER .. "—|r prix min" .. (sigma and "      |TInterface\\Buttons\\WHITE8X8:9:9:0:0:8:8:0:8:0:8:110:110:110|t zone normale" or ""))
+  local smax = 0
+  for _, p in ipairs(view) do if p.stock and p.stock > smax then smax = p.stock end end
+  ch.legend:SetText(AMBER .. "—|r prix min" .. (sigma and "      |TInterface\\Buttons\\WHITE8X8:9:9:0:0:8:8:0:8:0:8:110:110:110|t zone normale" or "")
+    .. (smax > 0 and "      |TInterface\\Buttons\\WHITE8X8:9:9:0:0:8:8:0:8:0:8:90:130:200|t stock en vente" or ""))
   if sigma then addBands(view, sigma) else
     for _, p in ipairs(view) do p.bu, p.bd = nil, nil end
   end
@@ -673,6 +682,30 @@ local function renderChart(ch, pts, days, sigma)
     label:SetText(money(floor(lo + (hi - lo) * (i - 1) / 2 + 0.5)))
   end
   drawDays(ch, t0, t1)
+
+  -- stock en vente : barres bleutées dans le bas du graphique (30 % de la hauteur = le plus gros stock affiché)
+  if smax > 0 then
+    local bh = ch.h * 0.3
+    for i, p in ipairs(view) do
+      if p.stock then
+        local x = ch.sx(p.t)
+        local xl = i > 1 and (ch.sx(view[i - 1].t) + x) / 2 or x
+        local xr = i < #view and (x + ch.sx(view[i + 1].t)) / 2 or x
+        local b = pooled(ch, "bars", i, function()
+          local tex = ch.frame:CreateTexture(nil, "BORDER")
+          tex:SetColorTexture(0.35, 0.5, 0.8, 0.3)
+          return tex
+        end)
+        b:ClearAllPoints()
+        b:SetPoint("BOTTOMLEFT", ch.frame, "BOTTOMLEFT", xl, 0)
+        b:SetSize(math.max(1, xr - xl - 1), math.max(1, p.stock / smax * bh))
+      end
+    end
+    ch.stockMax:ClearAllPoints()
+    ch.stockMax:SetPoint("BOTTOMRIGHT", ch.frame, "BOTTOMRIGHT", -2, bh + 1) -- dans le cadre (pas de marge à droite)
+    ch.stockMax:SetText(BreakUpLargeNumbers and BreakUpLargeNumbers(smax) or tostring(smax))
+    ch.stockMax:Show()
+  end
 
   -- zone normale : remplissage gris entre les bandes
   if sigma then

@@ -127,26 +127,31 @@ def typical_min(con, ah, now, days=7):
 
 
 def addon_history(con, ah, now):
-    """Historique compact par objet : "age:min;age:min;..." en base 36, du plus ancien au plus récent.
-    age = heures avant `now` ; créneaux de plus en plus larges avec l'âge (voir ADDON_STEPS)."""
-    pts = defaultdict(dict)  # item -> créneau -> [ts_max, [prix min]]
-    for iid, ts, mn in con.execute(
-            """SELECT item_id, ts, min_unit FROM item_stats
+    """Historique compact par objet : "age:min::stock;..." en base 36, du plus ancien au plus récent.
+    age = heures avant `now` ; créneaux de plus en plus larges avec l'âge (voir ADDON_STEPS).
+    stock = unités en vente (médiane du créneau). Le 3e champ (vide) est réservé à la médiane des prix :
+    les anciennes versions de l'addon lisent "age:min" et ignorent la suite."""
+    pts = defaultdict(dict)  # item -> créneau -> [ts_max, [prix min], [stock]]
+    for iid, ts, mn, q in con.execute(
+            """SELECT item_id, ts, min_unit, qty FROM item_stats
                WHERE ah_key=? AND ts>=? AND min_unit>0 ORDER BY ts""", (ah, now - ADDON_HISTORY_DAYS * 86400)):
         age = now - ts
         step = next(s for d, s in ADDON_STEPS if d is None or age < d * 86400)
-        p = pts[iid].setdefault((step, ts // step), [ts, []])
+        p = pts[iid].setdefault((step, ts // step), [ts, [], []])
         p[0] = ts
         p[1].append(mn)
+        if q is not None:
+            p[2].append(q)
     hist = {}
     for iid, buckets in pts.items():
         if len(buckets) < 2:
             continue
         out = []
-        for (step, _), (ts, mins) in sorted(buckets.items(), key=lambda kv: kv[1][0]):
+        for (step, _), (ts, mins, qtys) in sorted(buckets.items(), key=lambda kv: kv[1][0]):
             # créneaux courts : le plus bas ; créneaux longs : la médiane (niveau typique, pas un creux isolé)
             mn = min(mins) if step <= 86400 else sorted(mins)[len(mins) // 2]
-            out.append(f"{b36(round((now - ts) / 3600))}:{b36(mn)}")
+            stock = f"::{b36(sorted(qtys)[len(qtys) // 2])}" if qtys else ""
+            out.append(f"{b36(round((now - ts) / 3600))}:{b36(mn)}{stock}")
         hist[iid] = ";".join(out)
     return hist
 
