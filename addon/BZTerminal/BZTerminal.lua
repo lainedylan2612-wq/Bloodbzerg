@@ -296,11 +296,12 @@ local DOW_SHORT = { "Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam" } -- date("*
 
 local function dayLabel(t, withHour)
   local d = date("*t", t)
-  return format("%s %02d/%02d", DOW_SHORT[d.wday], d.day, d.month) .. (withHour and format(" %dh", d.hour) or "")
+  return format("%s %02d/%02d", DOW_SHORT[d.wday], d.day, d.month) .. (withHour and format(" %02dh%02d", d.hour, d.min) or "")
 end
 
-local function pointText(p, now, hourly)
-  local s = now and "Maintenant" or dayLabel(p.t, hourly)
+local function pointText(p, now)
+  -- l'heure est toujours affichée au survol, quelle que soit la période du graphique
+  local s = now and "Maintenant" or dayLabel(p.t, true)
   if p.bu and p.bd then
     local tag = p.min < p.bd and (GREEN .. "  sous la zone|r") or p.min > p.bu and (RED .. "  au-dessus|r") or ""
     s = s .. tag
@@ -2625,6 +2626,128 @@ local function snipeOpen()
   snipeFold(true)
 end
 
+-- ===================================================================== auto-refresh de la page HV
+-- Bouton sous l'HV : rafraîchit toutes les N s la page affichée (liste de recherche, objet, composant).
+-- Il s'ARRÊTE dès que tu touches à un achat : quantité tapée ou cliquée, ligne d'annonce
+-- sélectionnée, fenêtre de confirmation, ou achat en cours dans le panneau BZ.
+local AUTO_PERIOD = 5
+local auto = { on = false }
+
+local function autoLabel(reason)
+  local b = auto.btn
+  if not b then return end
+  if auto.on then
+    local left = math.max(0, math.ceil((auto.next or 0) - GetTime()))
+    b:SetText(format("Auto-refresh : ON (%d s)", left))
+  else
+    b:SetText(reason and ("Auto-refresh : arrêté (" .. reason .. ")") or "Auto-refresh : OFF")
+  end
+end
+
+local function autoStop(reason)
+  if not auto.on then return end
+  auto.on = false
+  autoLabel(reason)
+  if reason then print(format("%s : auto-refresh arrêté (%s).", TITLE, reason)) end
+end
+
+local function ahFrame(name)
+  local ah = AuctionHouseFrame
+  local f = ah and ah[name]
+  if f and f.IsShown and f:IsShown() then return f end
+end
+
+-- quelque chose est en train d'être acheté : on arrête
+local function autoBuying()
+  local ah = AuctionHouseFrame
+  if not ah then return end
+  if ah.BuyDialog and ah.BuyDialog:IsShown() then return "confirmation d'achat" end
+  local c = ahFrame("CommoditiesBuyFrame")
+  local box = c and c.BuyDisplay and c.BuyDisplay.QuantityInput and c.BuyDisplay.QuantityInput.InputBox
+  if box and box.HasFocus and box:HasFocus() then return "quantité" end
+  local it = ahFrame("ItemBuyFrame")
+  local bo = it and it.BuyoutFrame and it.BuyoutFrame.BuyoutButton
+  if bo and bo.IsEnabled and bo:IsEnabled() then return "annonce sélectionnée" end
+  if buy.pending or buy.quote then return "achat en cours" end
+end
+
+-- accroche une seule fois les actions d'achat de l'HV : la moindre touche arrête l'auto-refresh
+local function autoHooks()
+  if auto.hooked or not AuctionHouseFrame then return end
+  auto.hooked = true
+  local function hook(obj, script, reason, userOnly)
+    if obj and obj.HookScript then
+      pcall(obj.HookScript, obj, script, function(_, user)
+        if not userOnly or user then autoStop(reason) end
+      end)
+    end
+  end
+  local ah = AuctionHouseFrame
+  local bd = ah.CommoditiesBuyFrame and ah.CommoditiesBuyFrame.BuyDisplay
+  local qi = bd and bd.QuantityInput
+  if qi then
+    hook(qi.InputBox, "OnEditFocusGained", "quantité")
+    hook(qi.InputBox, "OnTextChanged", "quantité", true)
+    hook(qi.MaxButton, "OnClick", "quantité")
+  end
+  if bd then hook(bd.BuyButton, "OnClick", "achat") end
+  hook(ah.BuyDialog, "OnShow", "confirmation d'achat")
+  local it = ah.ItemBuyFrame
+  if it then
+    hook(it.BuyoutFrame and it.BuyoutFrame.BuyoutButton, "OnClick", "achat")
+    hook(it.BidFrame and it.BidFrame.BidButton, "OnClick", "enchère")
+  end
+end
+
+-- rafraîchit la page affichée avec le bouton « actualiser » de l'HV elle-même
+local function autoRefresh()
+  if AHC and AHC.IsThrottledMessageSystemReady and not AHC.IsThrottledMessageSystemReady() then return false end
+  for _, name in ipairs({ "CommoditiesBuyFrame", "ItemBuyFrame", "BrowseResultsFrame" }) do
+    local f = ahFrame(name)
+    local rb = f and f.ItemList and f.ItemList.RefreshFrame and f.ItemList.RefreshFrame.RefreshButton
+    if rb then
+      if rb.IsEnabled and not rb:IsEnabled() then return false end
+      rb:Click()
+      return true
+    end
+  end
+  return true -- onglet Vendre / Enchères : rien à rafraîchir, on réessaie au prochain tour
+end
+
+local function autoToggle()
+  if auto.on then autoStop() autoLabel() return end
+  autoHooks()
+  auto.on = true
+  auto.next = GetTime() + (initSaved().autoPeriod or AUTO_PERIOD)
+  autoLabel()
+end
+
+local function autoOpen()
+  if not AuctionHouseFrame then return end
+  if not auto.btn then
+    local b = button(AuctionHouseFrame, "Auto-refresh : OFF", 190, 22, autoToggle)
+    _G.BZTerminalAutoRefresh = b
+    b:SetPoint("TOPRIGHT", AuctionHouseFrame, "BOTTOMRIGHT", 0, -2)
+    local acc = 0
+    b:SetScript("OnUpdate", function(_, dt)
+      acc = acc + dt
+      if acc < 0.1 then return end
+      acc = 0
+      if not auto.on then return end
+      local why = autoBuying()
+      if why then autoStop(why) return end
+      if GetTime() >= (auto.next or 0) and autoRefresh() then
+        auto.next = GetTime() + (initSaved().autoPeriod or AUTO_PERIOD)
+      end
+      autoLabel()
+    end)
+    auto.btn = b
+  end
+  auto.on = false
+  auto.btn:Show()
+  autoLabel()
+end
+
 local buyEv = CreateFrame("Frame")
 if AHC and AHC.StartCommoditiesPurchase then
   for _, e in ipairs({ "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE",
@@ -2651,12 +2774,14 @@ buyEv:SetScript("OnEvent", function(_, event, a, b)
       end)
     end
     snipeOpen()
+    autoOpen()
   elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
     if type(a) == "table" then snipeGot(a.itemID, a) end
   elseif event == "AUCTION_HOUSE_CLOSED" then
     if buy.ui then buy.ui.frame:Hide() end
     if snipe.ui then snipe.ui.frame:Hide() end
     buy.pending, buy.quote, snipe.querying = nil, nil, nil
+    autoStop()
   elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
     if snipeGot(a) then return end -- recherche du scan : ne change pas le panneau d'achat
     -- réponse tardive ou en double d'une recherche du scan : le panneau d'achat ne change pas d'objet
@@ -2817,6 +2942,11 @@ SlashCmdList.BZTERMINAL = function(msg)
       print(TITLE .. " : snipe en direct " .. (s.snipeOff and "désactivé" or "activé") .. " (/bz snipe pour changer)")
     end
     placeBuy()
+  elseif cmd:find("^auto") then
+    local n = tonumber(cmd:match("(%d+)"))
+    if n then initSaved().autoPeriod = math.max(2, n) end
+    print(format("%s : auto-refresh de l'HV toutes les %d s (/bz auto <secondes> pour changer)", TITLE,
+                 initSaved().autoPeriod or AUTO_PERIOD))
   elseif cmd == "statut" or cmd == "status" then
     status()
   else
