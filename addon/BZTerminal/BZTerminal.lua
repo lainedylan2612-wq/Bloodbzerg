@@ -4,10 +4,9 @@
 --
 -- BZT_DATA.names[id]        = { nom, qualité }
 -- Compteur de farm : /bz farm (chrono, or ramassé, valeur des objets lootés, or par heure)
--- BZT_DATA.houses[key]      = { name, faction, ts, items = {...}, hist = {...} }
+-- BZT_DATA.houses[key]      = { name, faction, ts, items = {...} }  (courbes : BZT_HIST, voir « historique »)
 --   items[id] = { min, médiane, médiane 7j, ventes 24h, min il y a 24h, prix min habituel 7j,  (cuivre/unité)
 --                 liquidité 0-3, ventes/jour x10, % des tranches de 6 h avec vente, stock moyen }
---   hist[id]  = "age:min:med;..." (base 36, âge en heures, du plus ancien au plus récent)
 
 local TITLE = "|cffffa028BZ Terminal|r"
 local GREY, GREEN, RED, AMBER = "|cff808080", "|cff3ddc84", "|cffff4d4d", "|cffffa028"
@@ -139,7 +138,64 @@ local function isRefuge(e)
          and (not e[6] or e[1] >= e[6] * 0.97) -- pas en train de décrocher sous son prix habituel
 end
 
+-- ===================================================================== historique (addon à part)
+-- Les courbes sont dans l'addon BZTerminal_History (History.lua), chargé seulement à la première
+-- ouverture d'un graphique : la connexion et le /reload restent légers.
+-- BZT_HIST.houses[clé de l'HV] = { ts, hist = { [id] = "age:min:stock;..." } } (base 36) ;
+-- un champ vide reprend le point précédent (âge vide = 1 h plus tard, prix / stock vides = inchangés).
+local HIST = { ADDON = "BZTerminal_History" }
+
+-- charge l'addon d'historique (une seule tentative par session) ; renvoie l'HV de BZT_HIST ou nil
+function HIST.get(h)
+  if type(BZT_HIST) ~= "table" and not HIST.tried then
+    HIST.tried = true
+    local load = (C_AddOns and C_AddOns.LoadAddOn) or LoadAddOn
+    local enable = (C_AddOns and C_AddOns.EnableAddOn) or EnableAddOn
+    if load then
+      local ok, why = load(HIST.ADDON)
+      if not ok and why == "DISABLED" and enable then -- désactivé dans la liste des addons : on le réactive
+        enable(HIST.ADDON)
+        ok, why = load(HIST.ADDON)
+      end
+      HIST.why = not ok and why or nil
+    end
+  end
+  if type(BZT_HIST) ~= "table" or type(BZT_HIST.houses) ~= "table" then return nil end
+  for key, hh in pairs(type(BZT_DATA) == "table" and BZT_DATA.houses or {}) do
+    if hh == h then return BZT_HIST.houses[key] end
+  end
+end
+
+-- pourquoi il n'y a pas de courbe (affiché dans le graphique), nil si l'historique est bien chargé
+function HIST.problem()
+  if type(BZT_HIST) == "table" or not HIST.tried or not ((C_AddOns and C_AddOns.LoadAddOn) or LoadAddOn) then return nil end
+  if HIST.why == "MISSING" then
+    return "Historique pas encore installé : relance complètement le jeu (un /reload ne suffit pas la 1re fois)."
+  end
+  if not HIST.why then return "Historique pas encore téléchargé : attends la prochaine mise à jour puis /reload." end
+  return "Historique indisponible (addon « BZ Terminal - Historique » : " .. tostring(HIST.why) .. ")."
+end
+
+function HIST.parse(hh, id)
+  local s = hh.hist and hh.hist[id]
+  if not s then return nil end
+  local pts, age, mn, stock = {}, nil, nil, nil
+  for seg in (s .. ";"):gmatch("([^;]*);") do
+    local a, m, st = seg:match("^(%w*):?(%w*):?(%w*)$")
+    if a then
+      if a ~= "" then age = tonumber(a, 36) elseif age then age = age - 1 end
+      if m ~= "" then mn = tonumber(m, 36) end
+      if st ~= "" then stock = tonumber(st, 36) end
+      if age and mn then pts[#pts + 1] = { t = hh.ts - age * 3600, min = mn, med = mn, stock = stock } end
+    end
+  end
+  return pts
+end
+
 local function parseHistory(h, id)
+  local hh = HIST.get(h)
+  if hh then return HIST.parse(hh, id) end
+  -- ancien format (historique dans Data.lua)
   local s = h.hist and h.hist[id]
   if not s then return nil end
   local pts = {}
@@ -600,6 +656,7 @@ local function addBands(view, sigma)
 end
 
 -- repères de temps, selon la durée affichée :
+--   ≤ 3 j : un trait par minuit (« Lun 7 ») et des traits discrets à 6 h, 12 h, 18 h
 --   ≤ 10 j : un trait par minuit, le jour écrit au milieu (« Lun 7 »)
 --   ≤ 45 j : un trait par minuit (plus marqué le lundi), les lundis écrits (« Lun 07/12 »)
 --   ≤ 200 j : un trait par lundi (plus marqué le 1er du mois), les mois écrits (« 1 janv. »)
@@ -609,7 +666,8 @@ local MONTHS = { "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "ao�
 local function drawDays(ch, t0, t1)
   local span = (t1 - t0) / 86400
   local d = date("*t", t0)
-  local day = { year = d.year, month = d.month, day = d.day + 1, hour = 0 }
+  -- vue courte (≤ 3 j) : on part du minuit d'avant, pour placer aussi les heures du premier jour
+  local day = { year = d.year, month = d.month, day = d.day + (span <= 3 and 0 or 1), hour = 0 }
   local n, nl, guard = 0, 0, 0
   local function label(at, text)
     nl = nl + 1
@@ -627,7 +685,8 @@ local function drawDays(ch, t0, t1)
     local dd = date("*t", m)
     local monday, first = dd.wday == 2, dd.day == 1
     local alpha
-    if span <= 10 then alpha = 0.08
+    if m < t0 then alpha = nil
+    elseif span <= 10 then alpha = 0.08
     elseif span <= 45 then alpha = monday and 0.09 or 0.03
     elseif span <= 200 then alpha = first and 0.10 or (monday and 0.03 or nil)
     else alpha = first and 0.07 or nil end
@@ -643,7 +702,27 @@ local function drawDays(ch, t0, t1)
       g:SetPoint("BOTTOMLEFT", ch.frame, "BOTTOMLEFT", ch.sx(m), 0)
       g:SetHeight(ch.h)
     end
-    if span <= 10 then
+    if span <= 3 then
+      -- ≤ 3 j : le jour à minuit, puis 6 h / 12 h / 18 h (traits plus discrets)
+      for k = 0, 3 do
+        local at = m + k * 21600
+        if at >= t0 and at <= t1 then
+          label(at, k == 0 and format("%s %d", DOW_SHORT[dd.wday], dd.day) or (k * 6 .. " h"))
+          if k > 0 then
+            n = n + 1
+            local g = pooled(ch, "vgrid", n, function()
+              local tex = ch.frame:CreateTexture(nil, "BORDER")
+              tex:SetWidth(1)
+              return tex
+            end)
+            g:SetColorTexture(1, 1, 1, 0.035)
+            g:ClearAllPoints()
+            g:SetPoint("BOTTOMLEFT", ch.frame, "BOTTOMLEFT", ch.sx(at), 0)
+            g:SetHeight(ch.h)
+          end
+        end
+      end
+    elseif span <= 10 then
       if m + 43200 < t1 then
         local md = date("*t", m + 43200)
         label(m + 43200, format("%s %d", DOW_SHORT[md.wday], md.day))
@@ -678,7 +757,7 @@ local function renderChart(ch, pts, days, sigma)
   if not ok then
     ch.info:SetText("")
     ch.empty:SetText(#(pts or {}) >= 2 and ("Pas assez de points sur " .. days .. " jours.")
-                     or "Pas encore d'historique pour cet objet.")
+                     or (not pts and HIST.problem()) or "Pas encore d'historique pour cet objet.")
     ch.empty:Show()
     return nil
   end
@@ -1177,6 +1256,7 @@ end
 
 -- périodes de la courbe (days = 0 : tout l'historique)
 local PERIODS = {
+  { days = 2, label = "48 h", w = 46 },
   { days = 7, label = "7 j", w = 46 },
   { days = 30, label = "30 j", w = 46 },
   { days = 90, label = "90 j", w = 46 },
@@ -1300,7 +1380,7 @@ function selectItem(id, keepRecent)
     return n
   end
   while sel < #PERIODS and avail[sel + 1] and count(PERIODS[sel].days) < 2 do sel = sel + 1 end
-  if sel == 1 and count(7) < 2 then sel = 2 end
+  if sel == 1 and count(PERIODS[1].days) < 2 then sel = 2 end
   days = PERIODS[sel].days
   local when = saved.view == "when"
   for i, b in ipairs(d.periodBtn) do b:SetEnabled(when or i ~= sel) end
@@ -1813,7 +1893,7 @@ local function createMain()
     b:SetPoint("TOPLEFT", (i - 1) * 50, -112)
     d.periodBtn[i] = b
   end
-  d.b7, d.b30 = d.periodBtn[1], d.periodBtn[2]
+  d.b48, d.b7, d.b30 = d.periodBtn[1], d.periodBtn[2], d.periodBtn[3]
   d.bWhen = button(B, "Quand vendre", 100, 20, function()
     saved.view = "when"
     if f.current then selectItem(f.current, true) end

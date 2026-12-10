@@ -5,6 +5,7 @@ import os
 import shutil
 import ssl
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .api import ROOT
 
 CONFIG = ROOT / "launcher.json"
 ADDON_SRC = ROOT / "addon" / "BZTerminal"
+HIST_SRC = ROOT / "addon" / "BZTerminal_History"
 SITE_URL = "https://lainedylan2612-wq.github.io/Bloodbzerg/"
 REPO = "lainedylan2612-wq/Bloodbzerg"
 BACKUP_DIR = ROOT / "data" / "sauvegardes"   # copie locale des sauvegardes GitHub (hors du dépôt)
@@ -117,6 +119,15 @@ def run(log=print, wow=None):
             shutil.copy2(f, dest / f.name)
     if fresh:
         log(f"Addon installé dans {dest}")
+    # historique des prix : addon à part, chargé à la première ouverture d'un graphique
+    hdest = wow / "Interface" / "AddOns" / HIST_SRC.name
+    hdest.mkdir(parents=True, exist_ok=True)
+    hfresh = not (hdest / f"{HIST_SRC.name}.toc").exists()
+    for f in HIST_SRC.iterdir():
+        if f.name != "History.lua":
+            shutil.copy2(f, hdest / f.name)
+    if hfresh and not fresh:
+        log("Historique des prix installé : relance complètement le jeu une fois (un /reload ne suffit pas).")
 
     meta = json.loads(fetch(SITE_URL + "api/meta.json"))
     h = (meta.get("houses") or [{}])[0]
@@ -131,16 +142,27 @@ def run(log=print, wow=None):
     except Exception as e:  # la copie locale ne doit jamais bloquer la mise à jour de l'addon
         log(f"Copie locale de la sauvegarde impossible pour l'instant : {e!r}")
 
-    if not fresh and (dest / "Data.lua").exists() and stamp.exists() and stamp.read_text() == version:
+    if (not fresh and not hfresh and (dest / "Data.lua").exists() and (hdest / "History.lua").exists()
+            and stamp.exists() and stamp.read_text() == version):
         log(f"Déjà à jour (HV du {when}).")
         return meta
 
+    # les deux fichiers sont téléchargés avant d'en remplacer un : ils restent de la même version
     data = fetch(SITE_URL + "Data.lua", timeout=180)
-    tmp = dest / "Data.lua.tmp"
-    tmp.write_bytes(data)
-    os.replace(tmp, dest / "Data.lua")
+    try:
+        hist = fetch(SITE_URL + "History.lua", timeout=300)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        hist = b""  # site pas encore régénéré avec l'historique à part : l'ancien Data.lua le contient encore
+    for folder, name, body in ((hdest, "History.lua", hist), (dest, "Data.lua", data)):
+        if not body:
+            continue
+        tmp = folder / (name + ".tmp")
+        tmp.write_bytes(body)
+        os.replace(tmp, folder / name)
     stamp.write_text(version)
 
-    log(f"Données à jour (HV du {when}, {len(data) // 1024} Ko)."
+    log(f"Données à jour (HV du {when}, {len(data) // 1024} Ko + historique {len(hist) // 1024} Ko)."
         + ("  Lance le jeu : l'addon est prêt." if fresh else "  En jeu : /reload"))
     return meta

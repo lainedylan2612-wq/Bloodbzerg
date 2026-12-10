@@ -85,6 +85,7 @@ def export(out: Path, db=None):
     names = {r[0]: (r[1], QUALITY.get(r[2], 1)) for r in con.execute("SELECT id, name, quality FROM items")
              if r[0] in ids and r[1]}
     write_lua(out / "Data.lua", lua_houses, names)
+    write_history_lua(out / "History.lua", lua_houses)
     con.close()
     return meta
 
@@ -94,12 +95,14 @@ def lua_str(s):
 
 
 ADDON_HISTORY_DAYS = 730
-# finesse de la courbe selon l'âge du point : plus on remonte, plus les points sont espacés
-ADDON_STEPS = ((7, 6 * 3600),        # 7 derniers jours : un point toutes les 6 h
-               (30, 86400),          # jusqu'à 30 jours : un point par jour
-               (90, 3 * 86400),      # jusqu'à 90 jours : un point tous les 3 jours
-               (365, 7 * 86400),     # jusqu'à 1 an : un point par semaine
-               (None, 14 * 86400))   # au-delà : un point toutes les 2 semaines
+# finesse de la courbe selon l'âge du point : plus on remonte, plus les points sont espacés.
+# L'historique est dans un addon à part (BZTerminal_History), chargé à la première ouverture d'un graphique :
+# il ne ralentit pas la connexion, d'où le point par heure (la base garde les relevés horaires 14 jours).
+ADDON_STEPS = ((14, 3600),           # 14 derniers jours : un point par heure
+               (30, 6 * 3600),       # jusqu'à 30 jours : un point toutes les 6 h
+               (90, 86400),          # jusqu'à 90 jours : un point par jour
+               (365, 3 * 86400),     # jusqu'à 1 an : un point tous les 3 jours
+               (None, 7 * 86400))    # au-delà : un point par semaine
 
 
 def b36(n):
@@ -127,10 +130,11 @@ def typical_min(con, ah, now, days=7):
 
 
 def addon_history(con, ah, now):
-    """Historique compact par objet : "age:min::stock;..." en base 36, du plus ancien au plus récent.
+    """Historique compact par objet : "age:min:stock;..." en base 36, du plus ancien au plus récent.
     age = heures avant `now` ; créneaux de plus en plus larges avec l'âge (voir ADDON_STEPS).
-    stock = unités en vente (médiane du créneau). Le 3e champ (vide) est réservé à la médiane des prix :
-    les anciennes versions de l'addon lisent "age:min" et ignorent la suite."""
+    stock = unités en vente (médiane du créneau).
+    Un champ vide reprend le point précédent : âge vide = 1 h de moins, prix ou stock vide = inchangé
+    (les deux-points inutiles en fin de point sont retirés ; « ; ; » = une heure plus tard, rien n'a bougé)."""
     pts = defaultdict(dict)  # item -> créneau -> [ts_max, [prix min], [stock]]
     for iid, ts, mn, q in con.execute(
             """SELECT item_id, ts, min_unit, qty FROM item_stats
@@ -147,13 +151,35 @@ def addon_history(con, ah, now):
         if len(buckets) < 2:
             continue
         out = []
+        pa = pm = ps = None
         for (step, _), (ts, mins, qtys) in sorted(buckets.items(), key=lambda kv: kv[1][0]):
             # créneaux courts : le plus bas ; créneaux longs : la médiane (niveau typique, pas un creux isolé)
             mn = min(mins) if step <= 86400 else sorted(mins)[len(mins) // 2]
-            stock = f"::{b36(sorted(qtys)[len(qtys) // 2])}" if qtys else ""
-            out.append(f"{b36(round((now - ts) / 3600))}:{b36(mn)}{stock}")
+            st = sorted(qtys)[len(qtys) // 2] if qtys else None
+            age = round((now - ts) / 3600)
+            fa = "" if pa is not None and age == pa - 1 else b36(age)
+            fm = "" if mn == pm else b36(mn)
+            fs = "" if st is None or st == ps else b36(st)
+            out.append(fa + (":" + fm if fm or fs else "") + (":" + fs if fs else ""))
+            pa, pm = age, mn
+            if st is not None:
+                ps = st
         hist[iid] = ";".join(out)
     return hist
+
+
+def write_history_lua(path: Path, houses):
+    """Historique des prix pour l'addon BZTerminal_History (chargé à la demande) :
+    BZT_HIST = { generated, houses = { [hv] = { ts, hist = { [id] = "..." } } } } (format : addon_history)."""
+    lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_HIST = {",
+             f"  generated = {int(time.time())},", "  houses = {"]
+    for h, board, hist in houses:
+        lines.append(f"    [{lua_str(h['key'])}] = {{ ts = {board['ts']}, hist = {{")
+        for iid in sorted(hist):
+            lines.append(f'      [{iid}]="{hist[iid]}",')
+        lines.append("    } },")
+    lines += ["  },", "}", ""]
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 LIQ_DAYS = 7
 SALES_FIX_TS = 1796570000  # 06/12/2026 : l'estimation des ventes ignore désormais les re-mises en vente
@@ -203,8 +229,8 @@ def write_lua(path: Path, houses, names=None):
     """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h, min habituel 7j,
     liquidité 0-3, ventes/jour x10, % tranches 6 h avec vente, stock moyen,
     volatilité x1000, référence 48 h, affaire (1 décrochage / 2 baisse), stock vs 24 h x100 si >= x2},
-    l'indice du marché (market),
-    l'historique des prix (hist) pour la courbe, et les noms {nom, qualité} pour la recherche."""
+    l'indice du marché (market) et les noms {nom, qualité} pour la recherche.
+    L'historique des prix (courbe) est à part : History.lua (voir write_history_lua)."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
              f"  generated = {int(time.time())},", "  names = {"]
     for iid in sorted(names or {}):
@@ -243,9 +269,6 @@ def write_lua(path: Path, houses, names=None):
         lines.append("    }, prof = {")  # meilleur moment pour vendre (voir bz/profile.py)
         for iid, p in sorted(board.get("prof", {}).items()):
             lines.append(f'      [{iid}]="{p}",')
-        lines.append("    }, hist = {")
-        for iid in sorted(hist):
-            lines.append(f'      [{iid}]="{hist[iid]}",')
         lines.append("    } },")
     lines += ["  },", "}", ""]
     path.write_text("\n".join(lines), encoding="utf-8")

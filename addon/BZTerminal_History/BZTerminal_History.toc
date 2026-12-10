@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: |cffffa028BZ Terminal|r - Historique
+## Notes: Courbes des prix de BZ Terminal. Chargé tout seul à la première ouverture d'un graphique (ne ralentit pas la connexion).
+## Author: lainedylan2612-wq
+## Version: 0.2.0
+## LoadOnDemand: 1
+## Dependencies: BZTerminal
+
+History.lua
