@@ -2155,10 +2155,11 @@ local function renderBuy()
     ui.plan:SetText(format("Acheter %s%d|r unités jusqu'à %s\nCoût %s · revente %s\nGain estimé %s%s|r (%+d %%) · écoulement %s",
       AMBER, plan.units, money(plan.top), money(plan.cost), money(plan.sell), GREEN, money(plan.gain),
       floor(plan.roi * 100 + 0.5), daysText(plan.units, plan.perDay)))
-    ui.qty:SetText(tostring(plan.units))
+    -- quantité tapée par toi (ou en cours de saisie) : on ne l'écrase pas au rafraîchissement
+    if not (ui.qty:HasFocus() or buy.userQty == id) then ui.qty:SetText(tostring(plan.units)) end
   else
     ui.plan:SetText(GREY .. (why or "") .. "|r")
-    ui.qty:SetText("")
+    if not (ui.qty:HasFocus() or buy.userQty == id) then ui.qty:SetText("") end
   end
   ui.prepare:SetEnabled(plan ~= nil)
   resetQuote()
@@ -2254,6 +2255,7 @@ local function createBuy()
   ui.qty:SetNumeric(true)
   ui.qty:SetScript("OnTextChanged", function(_, user)
     if not user then return end
+    buy.userQty = buy.id -- ta quantité pour cet objet : gardée jusqu'à ce que tu changes d'objet
     resetQuote()
     local n = wantedUnits()
     local p = n and evaluate(buy.book, n, resaleRef(entry(buy.id)) or 0)
@@ -2818,6 +2820,8 @@ function auto.buying()
   local it = auto.ahFrame("ItemBuyFrame")
   local bo = it and it.BuyoutFrame and it.BuyoutFrame.BuyoutButton
   if bo and bo.IsEnabled and bo:IsEnabled() then return "annonce sélectionnée" end
+  local q = buy.ui and buy.ui.frame:IsShown() and buy.ui.qty
+  if q and q:IsShown() and q:HasFocus() then return "quantité" end -- champ quantité du panneau BZ
   if buy.pending or buy.quote then return "achat en cours" end
 end
 
