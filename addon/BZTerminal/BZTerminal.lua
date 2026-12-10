@@ -277,6 +277,13 @@ function FL.tooltip(tooltip, id)
   end
 end
 
+-- % de gain sur le prix d'achat : (+52 %) en vert, (-8 %) en rouge
+function FL.pct(gain, cost)
+  if not (gain and cost and cost > 0) then return "" end
+  local p = gain / cost * 100
+  return format("%s(%+d %%)|r", p < 0 and RED or GREEN, p < 0 and -floor(-p + 0.5) or floor(p + 0.5))
+end
+
 -- gain (vert, +) ou perte (rouge, -)
 function FL.signed(c)
   if not c then return "" end
@@ -3078,8 +3085,8 @@ function FL.sale(id, q, total, cut)
   while #arch > 3000 do table.remove(arch, 1) end
   FL.sold(id, n, total / q, gain)
   if FL.gains and FL.gains:IsShown() then FL.gainsRender() end
-  print(format("%s : vente suivie, %d x %s à %s → gain %s (stock suivi restant : %d)", TITLE, n, coloredName(id),
-               money(total / q), FL.signed(gain), FL.of(id) and FL.of(id).qty or 0))
+  print(format("%s : vente suivie, %d x %s à %s → gain %s %s (stock suivi restant : %d)", TITLE, n, coloredName(id),
+               money(total / q), FL.signed(gain), FL.pct(gain, avg * n), FL.of(id) and FL.of(id).qty or 0))
 end
 
 -- ===================================================================== archive des gains (fenêtre)
@@ -3095,16 +3102,18 @@ function FL.gainsRender()
                 or now - (d.hour * 3600 + d.min * 60 + d.sec) -- minuit aujourd'hui
   local sum = { 0, 0, 0, 0 }
   local cnt = { 0, 0, 0, 0 }
+  local spent = { 0, 0, 0, 0 } -- prix d'achat des unités vendues (base du % de gain)
   local limits = { today, now - 7 * 86400, now - 30 * 86400, -math.huge }
   local best
   for _, a in ipairs(arch) do
     for k = 1, 4 do
-      if a.t >= limits[k] then sum[k], cnt[k] = sum[k] + a.g, cnt[k] + 1 end
+      if a.t >= limits[k] then sum[k], cnt[k], spent[k] = sum[k] + a.g, cnt[k] + 1, spent[k] + a.b * a.q end
     end
     if not best or a.g > best.g then best = a end
   end
   local function line(label, k)
-    return format("%s%-14s|r %s  %s(%d vente%s)|r", GREY, label, FL.signed(sum[k]), GREY, cnt[k], cnt[k] > 1 and "s" or "")
+    return format("%s%s :|r %s %s  %s(%d vente%s)|r", GREY, label, FL.signed(sum[k]), FL.pct(sum[k], spent[k]),
+                  GREY, cnt[k], cnt[k] > 1 and "s" or "")
   end
   g.sum:SetText(table.concat({ line("Aujourd'hui", 1), line("7 derniers jours", 2), line("30 derniers jours", 3),
                                line("Depuis le début", 4) }, "\n"))
@@ -3120,22 +3129,23 @@ function FL.gainsRender()
   g.open:SetText(cost > 0 and format("En stock : investi %s · vaudrait %s au prix actuel (%s)%s", money(cost), money(value),
                                      FL.signed(value - cost), known and "" or GREY .. " · certains objets pas en vente|r")
                  or GREY .. "Aucun stock en cours.|r")
-  g.best:SetText(best and format("%sMeilleure vente :|r %d x %s  %s", GREY, best.q, coloredName(best.id), FL.signed(best.g)) or "")
+  g.best:SetText(best and format("%sMeilleure vente :|r %d x %s  %s %s", GREY, best.q, coloredName(best.id),
+                                 FL.signed(best.g), FL.pct(best.g, best.b * best.q)) or "")
   -- liste : par jour, ou chaque vente (les plus récentes en haut)
   local list = {}
   if g.mode == "days" then
     local days, order = {}, {}
     for _, a in ipairs(arch) do
       local k = date("%Y%m%d", a.t)
-      if not days[k] then days[k] = { t = a.t, g = 0, n = 0 }; order[#order + 1] = k end
-      days[k].g, days[k].n = days[k].g + a.g, days[k].n + 1
+      if not days[k] then days[k] = { t = a.t, g = 0, n = 0, c = 0 }; order[#order + 1] = k end
+      days[k].g, days[k].n, days[k].c = days[k].g + a.g, days[k].n + 1, days[k].c + a.b * a.q
     end
     table.sort(order, function(x, y) return x > y end)
     for _, k in ipairs(order) do
       local x = days[k]
       local dd = date("*t", x.t)
       list[#list + 1] = { left = format("%s %02d/%02d/%d", DOW_SHORT[dd.wday], dd.day, dd.month, dd.year),
-                          right = FL.signed(x.g) .. GREY .. format("  %d vente%s|r", x.n, x.n > 1 and "s" or "") }
+                          right = FL.signed(x.g) .. " " .. FL.pct(x.g, x.c) .. GREY .. format("  %d vente%s|r", x.n, x.n > 1 and "s" or "") }
     end
   else
     for i = #arch, 1, -1 do
@@ -3143,7 +3153,7 @@ function FL.gainsRender()
       local dd = date("*t", a.t)
       list[#list + 1] = { id = a.id,
                           left = format("%s%02d/%02d %02dh%02d|r  %d x %s", GREY, dd.day, dd.month, dd.hour, dd.min, a.q, coloredName(a.id)),
-                          right = format("%s%s → %s|r  %s", GREY, money(a.b), money(a.s), FL.signed(a.g)) }
+                          right = format("%s%s → %s|r  %s %s", GREY, money(a.b), money(a.s), FL.signed(a.g), FL.pct(a.g, a.b * a.q)) }
     end
   end
   g.list = list
@@ -3232,7 +3242,7 @@ function FL.gainsToggle()
     f.empty = f:CreateFontString(nil, "OVERLAY", "GameFontDisable")
     f.empty:SetPoint("TOP", list, "TOP", 0, -30)
     f.empty:SetText("Aucune vente archivée pour l'instant.\nLes ventes des objets suivis sont lues à l'ouverture de ta boîte aux lettres.")
-    f.mode, f.offset = "days", 0
+    f.mode, f.offset = "sales", 0 -- chaque revente d'abord ; « Par jour » pour le résumé
     f:Hide()
     FL.gains = f
   end
