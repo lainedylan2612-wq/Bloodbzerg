@@ -124,7 +124,8 @@ def run(log=print, wow=None):
     hdest.mkdir(parents=True, exist_ok=True)
     hfresh = not (hdest / f"{HIST_SRC.name}.toc").exists()
     for f in HIST_SRC.iterdir():
-        if f.name != "History.lua":
+        # History.lua du dépôt = fichier vide : posé seulement s'il n'y en a pas encore (sinon erreur au chargement)
+        if f.name != "History.lua" or not (hdest / f.name).exists():
             shutil.copy2(f, hdest / f.name)
     if hfresh and not fresh:
         log("Historique des prix installé : relance complètement le jeu une fois (un /reload ne suffit pas).")
