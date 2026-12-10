@@ -1038,6 +1038,7 @@ local function listItems()
     out[1] = { action = FL.gainsToggle, text = format("%s> Archive des gains|r  %s", AMBER,
                                                       nSales > 0 and (FL.signed(total) .. GREY .. format(" · %d vente%s|r", nSales, nSales > 1 and "s" or ""))
                                                       or GREY .. "aucune vente encore|r") }
+    out[2] = { action = function() FL.manualPrompt() end, text = AMBER .. "+ Ajouter un achat fait sans le suivi|r" }
     for _, r in ipairs(rows) do out[#out + 1] = r end
     main.count:SetText(n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » au-dessus de l'HV.|r"
       or format("%d objet%s · investi %s", n, n > 1 and "s" or "", money(invested)))
@@ -3089,6 +3090,63 @@ function FL.sale(id, q, total, cut)
                money(total / q), FL.signed(gain), FL.pct(gain, avg * n), FL.of(id) and FL.of(id).qty or 0))
 end
 
+-- ===================================================================== achat ajouté à la main
+-- /bz ajout <Maj+clic sur l'objet> <quantité> <prix unitaire>
+-- prix : « 3po50 », « 3g50s », « 50pa », « 2po 10pa 5pc », ou un nombre seul = pièces d'or (« 3,5 » = 3po50)
+function FL.parseMoney(s)
+  s = (s or ""):lower():gsub(",", "."):gsub("%s+", "")
+  if s == "" then return nil end
+  if s:find("^[%d.]+$") then
+    local po = tonumber(s)
+    return po and floor(po * 10000 + 0.5)
+  end
+  local total, used, last = 0, 0, nil
+  for num, unit in s:gmatch("([%d.]+)(%a*)") do
+    local v = tonumber(num)
+    local mult = (unit == "po" or unit == "g" or unit == "o") and 10000
+                 or (unit == "pa" or unit == "s" or unit == "a") and 100
+                 or (unit == "pc" or unit == "c" or unit == "b") and 1
+                 -- nombre sans unité après une autre : l'unité suivante (« 3po50 » = 3po 50pa)
+                 or (unit == "" and (last == 10000 and 100 or last == 100 and 1))
+    if not (v and mult) then return nil end
+    total, used, last = total + v * mult, used + #num + #unit, mult
+  end
+  if used ~= #s then return nil end
+  return total > 0 and floor(total + 0.5) or nil
+end
+
+function FL.manualAdd(args, id)
+  local usage = TITLE .. " : tape |cffffd100/bz ajout|r puis Maj+clic sur l'objet, la quantité et le prix unitaire payé. "
+    .. "Ex. : |cffffd100/bz ajout [Runecloth Bag] 20 3po|r  (prix : 3po50, 75pa, 3,5…)"
+  -- on retire le lien de l'objet, il reste « quantité prix »
+  local rest = (args or ""):gsub("|c%x+|H.-|h.-|h|r", ""):gsub("|H.-|h.-|h", "")
+  local name, qty, price = rest:match("^%s*(.-)%s*(%d+)%s+(%S.-)%s*$")
+  -- pas de lien : le nom tapé (sans faute, majuscules indifférentes)
+  if not id and name and name ~= "" and type(BZT_DATA) == "table" and BZT_DATA.names then
+    local want = name:gsub("[%[%]]", ""):lower()
+    for nid, n in pairs(BZT_DATA.names) do
+      if type(n) == "table" and n[1] and n[1]:lower() == want then id = nid break end
+    end
+  end
+  local unit = FL.parseMoney(price)
+  qty = tonumber(qty)
+  if not id or not qty or qty <= 0 or not unit then print(usage) return end
+  local f = FL.add(id, qty, unit * qty)
+  if not f then print(usage) return end
+  f.log[#f.log].manual = true
+  print(format("%s : achat ajouté à la main, %d x %s à %s → revends au moins à %s%s|r (stock suivi : %d)", TITLE, qty,
+               coloredName(id), money(unit), GREEN, money(FL.breakEven(unit)), f.qty))
+  if main and main:IsShown() and main.tab == "flip" then refreshList(true) end
+end
+
+-- ligne de l'onglet Revente : prépare la commande dans le chat (il reste à Maj+cliquer l'objet)
+function FL.manualPrompt()
+  local open = ChatFrame_OpenChat or (ChatFrameUtil and ChatFrameUtil.OpenChat)
+  if open then open("/bz ajout ") end
+  print(TITLE .. " : Maj+clic sur l'objet (sacs), puis tape la quantité et le prix unitaire payé, et Entrée. "
+    .. "Ex. : |cffffd100/bz ajout [Runecloth Bag] 20 3po|r")
+end
+
 -- ===================================================================== archive des gains (fenêtre)
 -- Totaux (aujourd'hui, 7 j, 30 j, tout), stock encore en cours, puis la liste par jour ou vente par vente.
 local GAIN_ROWS = 16
@@ -3447,7 +3505,9 @@ SlashCmdList.BZTERMINAL = function(msg)
     msg = msg:sub(3)
     id = id or tonumber(msg)
   end
-  if id then
+  if cmd:find("^ajout") then
+    FL.manualAdd((msg:gsub("^%S+%s*", "")), id)
+  elseif id then
     if getHouse() then openItem(id) else status() end
   elseif msg == "" then
     BZT_Toggle()
