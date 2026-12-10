@@ -219,6 +219,13 @@ end
 
 function FL.avg(f) return f.cost / f.qty end
 
+-- archive des ventes suivies : { {t = date, id, q = quantité, b = prix d'achat u., s = prix de vente u., g = gain net}, ... }
+function FL.archive()
+  local s = initSaved()
+  s.flipArch = s.flipArch or {}
+  return s.flipArch
+end
+
 function FL.add(id, qty, total)
   if not (id and qty and qty > 0 and total and total > 0) then return end
   local fl = initSaved().flip
@@ -1022,11 +1029,15 @@ local function listItems()
       end
     end
     table.sort(rows, function(a, b) return a.t > b.t end) -- derniers achats en haut
+    local total, nSales = 0, 0
+    for _, a in ipairs(FL.archive()) do total, nSales = total + a.g, nSales + 1 end
+    -- première ligne : ouvre l'archive de tous les gains
+    out[1] = { action = FL.gainsToggle, text = format("%s> Archive des gains|r  %s", AMBER,
+                                                      nSales > 0 and (FL.signed(total) .. GREY .. format(" · %d vente%s|r", nSales, nSales > 1 and "s" or ""))
+                                                      or GREY .. "aucune vente encore|r") }
     for _, r in ipairs(rows) do out[#out + 1] = r end
-    local profit = initSaved().flipProfit
-    main.count:SetText((n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » au-dessus de l'HV.|r"
+    main.count:SetText(n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » au-dessus de l'HV.|r"
       or format("%d objet%s · investi %s", n, n > 1 and "s" or "", money(invested)))
-      .. (profit and (" · gain réalisé " .. FL.signed(profit)) or ""))
   elseif tab == "refuge" then
     local list = {}
     for id, e in pairs(house.items) do
@@ -1088,7 +1099,8 @@ local function updateRows()
   for i, row in ipairs(main.rows) do
     local it = list[main.offset + i]
     row.header = it and it.header or false
-    if it and it.header then -- titre de catégorie (favoris)
+    row.action = it and it.action or false
+    if it and (it.header or it.action) then -- titre de catégorie (favoris) ou ligne-bouton (archive)
       row.id = nil
       row.icon:SetTexture(nil)
       row.name:SetText(it.text)
@@ -1123,7 +1135,7 @@ function refreshList(keepOffset)
     main.offset, main.cursor = 0, 1
     -- curseur sur le premier objet (pas sur un titre de catégorie) : Entrée ouvre le meilleur résultat
     for i, it in ipairs(main.list) do
-      if not it.header then main.cursor = i; break end
+      if not (it.header or it.action) then main.cursor = i; break end
     end
   end
   main.offset = math.max(0, math.min(main.offset, #main.list - ROWS))
@@ -1339,6 +1351,7 @@ end
 
 local function rowClick(row, button)
   if row.header then return toggleGroup(row.header) end
+  if row.action then return row.action() end
   local id = row.id
   if not id then return end
   if button == "RightButton" then
@@ -1445,7 +1458,7 @@ local function createMain()
   end)
   sb:SetScript("OnEnterPressed", function()
     local it = f.list[f.cursor]
-    if it and it.header then toggleGroup(it.header) elseif it then selectItem(it.id) end
+    if it and it.header then toggleGroup(it.header) elseif it and it.action then it.action() elseif it then selectItem(it.id) end
   end)
   sb:SetScript("OnEscapePressed", function(self)
     if self:GetText() ~= "" then self:SetText("") else self:ClearFocus(); f:Hide() end
@@ -3055,9 +3068,171 @@ function FL.sale(id, q, total, cut)
   local gain = (total - cut) * n / q - avg * n -- ce que tu touches, moins ce que ces unités t'ont coûté
   local s = initSaved()
   s.flipProfit = (s.flipProfit or 0) + gain
+  -- archive permanente des ventes (gardée même quand l'objet n'est plus suivi)
+  local arch = FL.archive()
+  arch[#arch + 1] = { t = time(), id = id, q = n, b = floor(avg + 0.5), s = floor(total / q + 0.5), g = floor(gain + 0.5) }
+  while #arch > 3000 do table.remove(arch, 1) end
   FL.sold(id, n, total / q, gain)
+  if FL.gains and FL.gains:IsShown() then FL.gainsRender() end
   print(format("%s : vente suivie, %d x %s à %s → gain %s (stock suivi restant : %d)", TITLE, n, coloredName(id),
                money(total / q), FL.signed(gain), FL.of(id) and FL.of(id).qty or 0))
+end
+
+-- ===================================================================== archive des gains (fenêtre)
+-- Totaux (aujourd'hui, 7 j, 30 j, tout), stock encore en cours, puis la liste par jour ou vente par vente.
+local GAIN_ROWS = 16
+
+function FL.gainsRender()
+  local g = FL.gains
+  if not g then return end
+  local arch, now = FL.archive(), time()
+  local d = date("*t", now)
+  local today = time({ year = d.year, month = d.month, day = d.day, hour = 0 })
+                or now - (d.hour * 3600 + d.min * 60 + d.sec) -- minuit aujourd'hui
+  local sum = { 0, 0, 0, 0 }
+  local cnt = { 0, 0, 0, 0 }
+  local limits = { today, now - 7 * 86400, now - 30 * 86400, -math.huge }
+  local best
+  for _, a in ipairs(arch) do
+    for k = 1, 4 do
+      if a.t >= limits[k] then sum[k], cnt[k] = sum[k] + a.g, cnt[k] + 1 end
+    end
+    if not best or a.g > best.g then best = a end
+  end
+  local function line(label, k)
+    return format("%s%-14s|r %s  %s(%d vente%s)|r", GREY, label, FL.signed(sum[k]), GREY, cnt[k], cnt[k] > 1 and "s" or "")
+  end
+  g.sum:SetText(table.concat({ line("Aujourd'hui", 1), line("7 derniers jours", 2), line("30 derniers jours", 3),
+                               line("Depuis le début", 4) }, "\n"))
+  -- stock encore à revendre : ce qu'il vaudrait vendu au prix actuel de l'HV (après les 5 %)
+  local cost, value, known = 0, 0, true
+  for id, f in pairs(initSaved().flip) do
+    if f.qty and f.qty > 0 then
+      local e = entry(id)
+      cost = cost + f.cost
+      if e and e[1] then value = value + e[1] * AH_CUT * f.qty else known = false end
+    end
+  end
+  g.open:SetText(cost > 0 and format("En stock : investi %s · vaudrait %s au prix actuel (%s)%s", money(cost), money(value),
+                                     FL.signed(value - cost), known and "" or GREY .. " · certains objets pas en vente|r")
+                 or GREY .. "Aucun stock en cours.|r")
+  g.best:SetText(best and format("%sMeilleure vente :|r %d x %s  %s", GREY, best.q, coloredName(best.id), FL.signed(best.g)) or "")
+  -- liste : par jour, ou chaque vente (les plus récentes en haut)
+  local list = {}
+  if g.mode == "days" then
+    local days, order = {}, {}
+    for _, a in ipairs(arch) do
+      local k = date("%Y%m%d", a.t)
+      if not days[k] then days[k] = { t = a.t, g = 0, n = 0 }; order[#order + 1] = k end
+      days[k].g, days[k].n = days[k].g + a.g, days[k].n + 1
+    end
+    table.sort(order, function(x, y) return x > y end)
+    for _, k in ipairs(order) do
+      local x = days[k]
+      local dd = date("*t", x.t)
+      list[#list + 1] = { left = format("%s %02d/%02d/%d", DOW_SHORT[dd.wday], dd.day, dd.month, dd.year),
+                          right = FL.signed(x.g) .. GREY .. format("  %d vente%s|r", x.n, x.n > 1 and "s" or "") }
+    end
+  else
+    for i = #arch, 1, -1 do
+      local a = arch[i]
+      local dd = date("*t", a.t)
+      list[#list + 1] = { id = a.id,
+                          left = format("%s%02d/%02d %02dh%02d|r  %d x %s", GREY, dd.day, dd.month, dd.hour, dd.min, a.q, coloredName(a.id)),
+                          right = format("%s%s → %s|r  %s", GREY, money(a.b), money(a.s), FL.signed(a.g)) }
+    end
+  end
+  g.list = list
+  g.offset = math.max(0, math.min(g.offset or 0, #list - GAIN_ROWS))
+  for i, row in ipairs(g.rows) do
+    local it = list[g.offset + i]
+    row.id = it and it.id or false
+    if it then
+      row.left:SetText(it.left)
+      row.right:SetText(it.right)
+      row:Show()
+    else
+      row:Hide()
+    end
+  end
+  g.empty:SetShown(#list == 0)
+  g.bDays:SetEnabled(g.mode ~= "days")
+  g.bSales:SetEnabled(g.mode == "days")
+end
+
+function FL.gainsToggle()
+  if not FL.gains then
+    local f = CreateFrame("Frame", "BZTerminalGains", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    f:SetSize(470, 150 + GAIN_ROWS * 18 + 20)
+    f:SetPoint("CENTER", 0, 40)
+    f:SetFrameStrata("DIALOG")
+    f:SetClampedToScreen(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    if f.SetBackdrop then
+      f:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                      edgeSize = 14, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+      f:SetBackdropColor(0.03, 0.03, 0.03, 0.97)
+      f:SetBackdropBorderColor(1, 0.63, 0.16, 0.9)
+    end
+    tinsert(UISpecialFrames, "BZTerminalGains") -- Échap ferme
+    CreateFrame("Button", nil, f, "UIPanelCloseButton"):SetPoint("TOPRIGHT", 2, 2)
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 14, -12)
+    title:SetText(AMBER .. "Archive des gains|r" .. GREY .. "  · achat-revente suivi|r")
+    f.sum = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    f.sum:SetPoint("TOPLEFT", 16, -40)
+    f.sum:SetJustifyH("LEFT")
+    f.open = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    f.open:SetPoint("TOPLEFT", 16, -104)
+    f.open:SetJustifyH("LEFT")
+    f.best = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    f.best:SetPoint("TOPLEFT", 16, -120)
+    f.best:SetJustifyH("LEFT")
+    f.bDays = button(f, "Par jour", 80, 20, function() f.mode = "days"; f.offset = 0; FL.gainsRender() end)
+    f.bDays:SetPoint("TOPRIGHT", -100, -40)
+    f.bSales = button(f, "Ventes", 80, 20, function() f.mode = "sales"; f.offset = 0; FL.gainsRender() end)
+    f.bSales:SetPoint("LEFT", f.bDays, "RIGHT", 4, 0)
+    local list = CreateFrame("Frame", nil, f)
+    list:SetPoint("TOPLEFT", 12, -140)
+    list:SetSize(446, GAIN_ROWS * 18)
+    list:EnableMouseWheel(true)
+    list:SetScript("OnMouseWheel", function(_, delta)
+      f.offset = math.max(0, math.min(#(f.list or {}) - GAIN_ROWS, (f.offset or 0) - delta * 3))
+      FL.gainsRender()
+    end)
+    f.rows = {}
+    for i = 1, GAIN_ROWS do
+      local r = CreateFrame("Button", nil, list)
+      r:SetSize(446, 18)
+      r:SetPoint("TOPLEFT", 0, -(i - 1) * 18)
+      local hl = r:CreateTexture(nil, "HIGHLIGHT")
+      hl:SetAllPoints()
+      hl:SetColorTexture(1, 1, 1, 0.08)
+      r.right = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      r.right:SetPoint("RIGHT", -4, 0)
+      r.right:SetJustifyH("RIGHT")
+      r.left = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      r.left:SetPoint("LEFT", 4, 0)
+      r.left:SetPoint("RIGHT", r.right, "LEFT", -8, 0)
+      r.left:SetJustifyH("LEFT")
+      r.left:SetWordWrap(false)
+      r:SetScript("OnEnter", function(self) if self.id then showItemTooltip(self, self.id) end end)
+      r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+      r:SetScript("OnClick", function(self) if self.id then openItem(self.id) end end)
+      f.rows[i] = r
+    end
+    f.empty = f:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    f.empty:SetPoint("TOP", list, "TOP", 0, -30)
+    f.empty:SetText("Aucune vente archivée pour l'instant.\nLes ventes des objets suivis sont lues à l'ouverture de ta boîte aux lettres.")
+    f.mode, f.offset = "days", 0
+    f:Hide()
+    FL.gains = f
+  end
+  if FL.gains:IsShown() then FL.gains:Hide() else FL.gains:Show(); FL.gainsRender() end
 end
 
 function FL.scanMail()
@@ -3268,6 +3443,8 @@ SlashCmdList.BZTERMINAL = function(msg)
     openMain({ tab = "refuge" })
   elseif cmd:find("^fav") then
     openMain({ tab = "fav" })
+  elseif cmd:find("^gain") or cmd:find("^archive") then
+    FL.gainsToggle()
   elseif cmd:find("^revente") or cmd:find("^suivi") then
     openMain({ tab = "flip" })
   elseif cmd == "farm" or cmd == "gold" then
