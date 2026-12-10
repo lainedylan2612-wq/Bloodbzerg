@@ -42,38 +42,87 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Récupérer la base depuis la branche data
-        # Si la branche data ne peut pas être téléchargée, on ARRÊTE tout : repartir d'une base vide
-        # écraserait l'historique (incident du 02/12). Si elle est téléchargée mais abîmée,
-        # on repart de la dernière sauvegarde quotidienne (Release « sauvegarde-AAAA-MM-JJ »).
+      - name: Récupérer la base
+        # La base vit dans la Release « base-courante » (fichiers jusqu'à 2 Go, au lieu de 100 Mo dans git).
+        # Si elle ne peut pas être téléchargée, on ARRÊTE tout : repartir d'une base vide écraserait
+        # l'historique (incident du 02/12). Si elle est abîmée : copie précédente, puis sauvegarde quotidienne.
+        # Ancien emplacement (branche data) : lu seulement si la Release n'existe pas encore (migration).
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p data
-          set +e
-          git ls-remote --exit-code --heads origin data > /dev/null
-          code=$?
-          set -e
-          if [ "$code" = "2" ]; then
-            echo "Pas encore de branche data : première collecte."
-            exit 0
-          fi
           check() { python -c "import sqlite3,sys; c=sqlite3.connect('data/auctions.db'); n=c.execute('select count(*) from snapshots').fetchone()[0]; print(n, 'scans'); sys.exit(n == 0)"; }
-          corrupt=0
+          # 1) Release base-courante
+          rel=""
           for i in 1 2 3 4 5; do
-            if git fetch --depth=1 origin data; then
-              if git show FETCH_HEAD:auctions.db.gz | gunzip > data/auctions.db && check; then
+            set +e
+            rel=$(gh api "repos/${{ github.repository }}/releases/tags/base-courante" --jq '.assets[].name' 2> "$RUNNER_TEMP/err")
+            code=$?
+            set -e
+            if [ "$code" = "0" ]; then rel="présente"$'\n'"$rel"; break; fi
+            if grep -q "HTTP 404" "$RUNNER_TEMP/err"; then rel="absente"; break; fi
+            cat "$RUNNER_TEMP/err"; rel=""
+            echo "Lecture de la Release base-courante échouée (essai $i), nouvel essai dans 20 s"
+            sleep 20
+          done
+          if [ -z "$rel" ]; then
+            echo "::error::Impossible de joindre la Release base-courante : arrêt pour ne pas écraser l'historique."
+            exit 1
+          fi
+          corrupt=0
+          if [ "$rel" != "absente" ]; then
+            # copies de la plus récente à la plus ancienne
+            for name in $(echo "$rel" | grep '^auctions-.*\.db\.gz$' | sort -r); do
+              ok=0
+              for i in 1 2 3 4 5; do
+                rm -rf "$RUNNER_TEMP/cur"
+                if gh release download base-courante --pattern "$name" --dir "$RUNNER_TEMP/cur"; then ok=1; break; fi
+                echo "Téléchargement de $name échoué (essai $i), nouvel essai dans 20 s"
+                sleep 20
+              done
+              if [ "$ok" = "0" ]; then
+                echo "::error::Impossible de télécharger la base ($name) : arrêt pour ne pas écraser l'historique."
+                exit 1
+              fi
+              if gunzip -c "$RUNNER_TEMP/cur/$name" > data/auctions.db && check; then
+                echo "Base lue depuis la Release base-courante : $name"
                 ls -lh data/auctions.db
                 exit 0
               fi
-              corrupt=1  # le contenu d'un commit ne change pas : inutile de réessayer
-              break
+              echo "::warning::Copie $name abîmée, essai de la précédente."
+              corrupt=1
+            done
+            # Release vide (premier envoi raté) : la branche data a encore la base, on la lit comme avant
+          fi
+          # 2) ancien emplacement : branche data (avant la migration)
+          if [ "$corrupt" = "0" ]; then
+            set +e
+            git ls-remote --exit-code --heads origin data > /dev/null
+            code=$?
+            set -e
+            if [ "$code" = "2" ]; then
+              echo "Pas encore de branche data : première collecte."
+              exit 0
             fi
-            echo "Téléchargement de la branche data échoué (essai $i), nouvel essai dans 20 s"
-            sleep 20
-          done
+          fi
+          if [ "$corrupt" = "0" ]; then
+            for i in 1 2 3 4 5; do
+              if git fetch --depth=1 origin data; then
+                if git show FETCH_HEAD:auctions.db.gz | gunzip > data/auctions.db && check; then
+                  echo "Base lue depuis la branche data (ancien emplacement) : elle part dans la Release à la fin du passage."
+                  ls -lh data/auctions.db
+                  exit 0
+                fi
+                corrupt=1  # le contenu d'un commit ne change pas : inutile de réessayer
+                break
+              fi
+              echo "Téléchargement de la branche data échoué (essai $i), nouvel essai dans 20 s"
+              sleep 20
+            done
+          fi
+          # 3) dernière sauvegarde quotidienne
           if [ "$corrupt" = "1" ]; then
-            echo "Base de la branche data abîmée : restauration depuis la dernière sauvegarde."
+            echo "Base abîmée : restauration depuis la dernière sauvegarde."
             tag=$(gh release list --limit 200 --json tagName -q '.[].tagName' | { grep '^sauvegarde-' || true; } | sort -r | head -1)
             if [ -n "$tag" ] && gh release download "$tag" --pattern auctions.db.gz --dir "$RUNNER_TEMP/restore" \
                && gunzip -c "$RUNNER_TEMP/restore/auctions.db.gz" > data/auctions.db && check; then
@@ -91,17 +140,39 @@ jobs:
           BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
         run: python cloud_run.py ${{ inputs.force && '--force-export' || '' }}
 
-      - name: Sauvegarder la base sur la branche data
+      - name: Sauvegarder la base (Release base-courante)
+        # chaque passage ajoute une copie horodatée puis efface les anciennes (on en garde 2) :
+        # si l'envoi échoue en route, la copie précédente reste intacte
+        if: steps.run.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          db="$RUNNER_TEMP/db"
+          mkdir -p "$db"
+          gzip -9 -c data/auctions.db > "$db/auctions.db.gz"
+          size=$(stat -c %s "$db/auctions.db.gz")
+          echo "Base compressée : $((size / 1000000)) Mo"
+          # une Release accepte des fichiers jusqu'à 2 Go
+          if [ "$size" -gt 1900000000 ]; then echo "::error::Base trop grosse pour une Release ($size octets)"; exit 1; fi
+          if [ "$size" -gt 1500000000 ]; then echo "::warning::Base compressée à $((size / 1000000)) Mo sur 1900 : prévoir l'archivage"; fi
+          if ! gh release view base-courante > /dev/null 2>&1; then
+            gh release create base-courante --latest=false --prerelease \
+              --title "Base de données (copie de travail)" \
+              --notes "Base complète utilisée par la collecte (auctions-AAAAMMJJ-HHMMSS.db.gz). Remplacée à chaque passage ; ne pas supprimer."
+          fi
+          name="auctions-$(date -u +%Y%m%d-%H%M%S).db.gz"
+          cp "$db/auctions.db.gz" "$db/$name"
+          gh release upload base-courante "$db/$name"
+          gh release view base-courante --json assets -q '.assets[].name' | { grep '^auctions-.*\.db\.gz$' || true; } \
+            | sort -r | tail -n +3 | while read -r old; do gh release delete-asset base-courante "$old" --yes; done
+
+      - name: Publier Data.lua sur la branche data
         if: steps.run.outputs.changed == 'true'
         run: |
           out="$RUNNER_TEMP/data-branch"
           mkdir -p "$out"
-          gzip -9 -c data/auctions.db > "$out/auctions.db.gz"
           cp site/Data.lua "$out/Data.lua"
           ls -lh "$out"
-          size=$(stat -c %s "$out/auctions.db.gz")
-          if [ "$size" -gt 95000000 ]; then echo "::error::Base trop grosse pour GitHub ($size octets)"; exit 1; fi
-          if [ "$size" -gt 75000000 ]; then echo "::warning::Base compressée à $((size / 1000000)) Mo sur 95 : prévoir l'archivage"; fi
           cd "$out"
           git init -q -b data
           git config user.name "bz-terminal-bot"
@@ -112,7 +183,7 @@ jobs:
           git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data
 
       - name: Sauvegarde quotidienne (Release GitHub)
-        # une copie complète de la base par jour, gardée 14 jours ; ne compte pas dans la limite de 95 Mo
+        # une copie complète de la base par jour, gardée 14 jours
         if: steps.run.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -122,9 +193,9 @@ jobs:
             echo "Sauvegarde du jour déjà faite ($tag)."
             exit 0
           fi
-          gh release create "$tag" "$RUNNER_TEMP/data-branch/auctions.db.gz" --latest=false \
+          gh release create "$tag" "$RUNNER_TEMP/db/auctions.db.gz" --latest=false \
             --title "Sauvegarde de la base du $(date -u +%d/%m/%Y)" \
-            --notes "Copie automatique de la base complète (auctions.db.gz). Restaurée automatiquement si la branche data est abîmée."
+            --notes "Copie automatique de la base complète (auctions.db.gz). Restaurée automatiquement si la copie de travail est abîmée."
           echo "Sauvegarde $tag créée."
           gh release list --limit 200 --json tagName -q '.[].tagName' | { grep '^sauvegarde-' || true; } | sort -r | tail -n +15 \
             | while read -r old; do gh release delete "$old" --yes --cleanup-tag && echo "Ancienne sauvegarde supprimée : $old"; done
