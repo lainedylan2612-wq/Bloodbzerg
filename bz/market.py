@@ -175,7 +175,6 @@ def band_sigma(pts):
     return 1.4826 * statistics.median(abs(x - c) for x in res)
 
 
-DEAL_DEPTH = 0.10       # prix d'une affaire : moyenne payée pour les 10 % d'unités les moins chères
 DEAL_RESALE_DAYS = 7    # ramassable : pas plus que ce qui se vend en 7 jours
 
 
@@ -187,20 +186,6 @@ def book(con, ah):
                                     ORDER BY item_id, unit_price""", (ah,)):
         out[iid].append((p, q))
     return out
-
-
-def depth_price(levels):
-    """Prix moyen payé pour acheter les 10 % d'unités les moins chères (au moins 1 unité).
-    Une annonce isolée d'1 unité très bas (souvent un appât) ne suffit plus à faire une affaire."""
-    total = sum(q for _, q in levels)
-    need = max(1, math.ceil(total * DEAL_DEPTH))
-    cost, got = 0, 0
-    for p, q in levels:
-        take = min(q, need - got)
-        cost, got = cost + p * take, got + take
-        if got >= need:
-            break
-    return cost / got
 
 
 def deal_depth(levels, ref, per_day):

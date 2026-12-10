@@ -1164,13 +1164,13 @@ local function listItems()
       or format("%d refuge%s : ont suivi le marché 2 semaines d'affilée%s", #list, #list > 1 and "s" or "",
                 house.refm and format(" (marché %+.0f %%/14 j)", house.refm) or ""))
   elseif tab == "deals" then
-    -- décrochages : prix = moyenne des 10 % d'unités les moins chères (e[17]), triés par gain total
-    -- ramassable (e[19], sans dépasser ce qui se vend en 7 j) ; repli sur le prix min (anciennes données)
+    -- décrochages : triés par gain total ramassable (e[18] unités, e[19] gain : annonces sous le seuil de
+    -- revente, sans dépasser ce qui se vend en 7 j) ; repli sur le gain d'une unité (anciennes données)
     local drops, slides = {}, {}
     for id, e in pairs(house.items) do
       local kind, ref = dealInfo(e)
       if kind == 1 then
-        local buy = e[17] or e[1]
+        local buy = e[1]
         drops[#drops + 1] = { id = id, buy = buy, units = e[18], total = e[19] or (ref * AH_CUT - buy),
                               pct = (1 - buy / ref) * 100 }
       elseif kind == 2 then
@@ -1339,12 +1339,11 @@ function selectItem(id, keepRecent)
   local chips, tips = {}, {}
   local kind, ref = dealInfo(e)
   if kind == 1 then
-    local buy = e[17] or e[1]
+    local buy = e[1]
     local pct = floor((1 - buy / ref) * 100 + 0.5)
     chips[#chips + 1] = format("%sDécrochage -%d %%|r", GREEN, pct)
-    tips[#tips + 1] = { GREEN .. "Décrochage|r", format("%d %% sous son prix normal des dernières 48 h (prix moyen des 10 %% "
-      .. "d'unités les moins chères : %s). Gain ~%s par unité si tu le revends à ce prix (après les 5 %% de commission).",
-      pct, money(buy), money(ref * AH_CUT - buy))
+    tips[#tips + 1] = { GREEN .. "Décrochage|r", format("%d %% sous son prix normal des dernières 48 h. Gain ~%s par unité "
+      .. "si tu le revends à ce prix (après les 5 %% de commission).", pct, money(ref * AH_CUT - buy))
       .. (e[18] and format(" Ramassable : %d unités sous le seuil de revente (au plus ce qui se vend en 7 j), gain total ~%s.",
                            e[18], money(e[19])) or "") }
   elseif kind == 2 then
