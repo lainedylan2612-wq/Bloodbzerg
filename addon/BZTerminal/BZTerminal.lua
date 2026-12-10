@@ -1356,21 +1356,27 @@ function FL.askSold(id)
   local f = FL.of(id)
   if not (f and StaticPopupDialogs and StaticPopup_Show) then return end
   StaticPopupDialogs.BZT_FLIP_SOLD = StaticPopupDialogs.BZT_FLIP_SOLD or {
-    text = "%s\nCombien en as-tu vendu (ou veux-tu retirer du suivi) ?",
+    text = "%s\n\nVendu hors HV (échange direct, sans les 5 %%) : quantité puis prix reçu par unité,\n"
+      .. "ex. « 2 150po », ou pour tout le lot « 2 300po total ».\n\n"
+      .. "Quantité seule : retirée du suivi sans compter de gain.",
     button1 = "Valider", button2 = "Annuler", hasEditBox = true, timeout = 0, whileDead = true,
     hideOnEscape = true, preferredIndex = 3,
     OnShow = function(self, data)
       local eb = self.editBox or self.EditBox
-      eb:SetText(tostring(FL.of(data) and FL.of(data).qty or ""))
+      eb:SetText(tostring(FL.of(data) and FL.of(data).qty or "") .. " ")
       eb:HighlightText()
     end,
     OnAccept = function(self, data)
       local eb = self.editBox or self.EditBox
-      local q = tonumber(eb:GetText())
+      local text = eb:GetText()
+      local q = tonumber(text:match("^%s*(%d+)%s*$"))
       if q and q > 0 then
         FL.sold(data, floor(q))
-        if main and main:IsShown() then refreshList(true) end
+        print(format("%s : %d x %s retiré%s du suivi (sans gain compté).", TITLE, q, coloredName(data), q > 1 and "s" or ""))
+      else
+        FL.directSale(text, data)
       end
+      if main and main:IsShown() then refreshList(true) end
     end,
     EditBoxOnEnterPressed = function(self)
       local p = self:GetParent()
@@ -3177,7 +3183,8 @@ end
 -- Chaque vente à l'HV envoie un courrier « Vente réussie » avec sa facture : objet, quantité, prix, commission.
 -- À l'ouverture de la boîte, les factures des objets suivis sont comptées une seule fois (même si le
 -- courrier reste dans la boîte) : le stock suivi baisse et le gain réel est noté.
-function FL.sale(id, q, total, cut)
+-- direct = vente hors HV (échange entre joueurs) : pas de commission, marquée « hors HV » dans l'archive
+function FL.sale(id, q, total, cut, direct)
   local f = FL.of(id)
   if not f or q <= 0 then return end
   local n = math.min(q, f.qty)
@@ -3187,12 +3194,32 @@ function FL.sale(id, q, total, cut)
   s.flipProfit = (s.flipProfit or 0) + gain
   -- archive permanente des ventes (gardée même quand l'objet n'est plus suivi)
   local arch = FL.archive()
-  arch[#arch + 1] = { t = time(), id = id, q = n, b = floor(avg + 0.5), s = floor(total / q + 0.5), g = floor(gain + 0.5) }
+  arch[#arch + 1] = { t = time(), id = id, q = n, b = floor(avg + 0.5), s = floor(total / q + 0.5), g = floor(gain + 0.5),
+                      h = direct or nil }
   while #arch > 3000 do table.remove(arch, 1) end
   FL.sold(id, n, total / q, gain)
   if FL.gains and FL.gains:IsShown() then FL.gainsRender() end
-  print(format("%s : vente suivie, %d x %s à %s → gain %s %s (stock suivi restant : %d)", TITLE, n, coloredName(id),
+  print(format("%s : %s, %d x %s à %s → gain %s %s (stock suivi restant : %d)", TITLE,
+               direct and "vente hors HV" or "vente suivie", n, coloredName(id),
                money(total / q), FL.signed(gain), FL.pct(gain, avg * n), FL.of(id) and FL.of(id).qty or 0))
+end
+
+-- vente faite hors HV : « quantité prix » (prix par unité, ou « total » pour tout le lot), sans commission
+-- /bz vente <Maj+clic sur l'objet> 2 150po   ou   clic droit sur l'objet dans l'onglet Revente
+function FL.directSale(args, id)
+  local usage = TITLE .. " : vente hors HV = quantité puis prix reçu par unité (ou ajoute « total »). "
+    .. "Ex. : |cffffd100/bz vente [Objet] 2 150po|r ou |cffffd100/bz vente [Objet] 2 300po total|r "
+    .. "(ou clic droit sur l'objet dans l'onglet Revente)."
+  local name, qty, total = FL.parseLot(args)
+  if not id and name then id = FL.idByName(name) end
+  if not (id and qty and total) then print(usage) return end
+  local f = FL.of(id)
+  if not f then print(TITLE .. " : " .. coloredName(id) .. " n'est pas dans tes achats suivis.") return end
+  if qty > f.qty then
+    print(format("%s : tu n'as que %d x %s en suivi, vente comptée pour %d (prix réparti).", TITLE, f.qty, coloredName(id), f.qty))
+  end
+  FL.sale(id, qty, total, 0, true)
+  if main and main:IsShown() and main.tab == "flip" then refreshList(true) end
 end
 
 -- ===================================================================== achat ajouté à la main
@@ -3251,29 +3278,39 @@ function FL.manualUndo(id)
   print(TITLE .. " : aucun ajout manuel à annuler" .. (id and (" pour " .. coloredName(id)) or "") .. ".")
 end
 
-function FL.manualAdd(args, id)
-  local usage = TITLE .. " : tape |cffffd100/bz ajout|r puis Maj+clic sur l'objet, la quantité et le prix payé "
-    .. "(par unité, ou ajoute « total »). Ex. : |cffffd100/bz ajout [Runecloth Bag] 20 3po|r ou "
-    .. "|cffffd100/bz ajout [Runecloth Bag] 38 30po50 total|r. Erreur : |cffffd100/bz ajout annuler|r"
-  -- on retire le lien de l'objet, il reste « quantité prix »
+-- « [nom] quantité prix [total] » → nom (ou nil), quantité, prix total du lot ; nil si illisible
+-- (le lien d'objet est retiré ; « total »/« tot » = le prix donné est celui de tout le lot)
+function FL.parseLot(args)
   local rest = (args or ""):gsub("|c%x+|H.-|h.-|h|r", ""):gsub("|H.-|h.-|h", "")
-  if rest:lower():find("^%s*annul") then return FL.manualUndo(id) end
-  -- « total » (ou « tot ») : le prix donné est celui de tout le lot, pas d'une unité
   local isTotal = false
   rest = rest:gsub("%s+[Tt][Oo][Tt][Aa]?[Ll]?%s*$", function() isTotal = true return "" end)
   rest = rest:gsub("^(.-%d+%s+)[Tt][Oo][Tt][Aa]?[Ll]?%s+", function(a) isTotal = true return a end)
   local name, qty, price = rest:match("^%s*(.-)%s*(%d+)%s+(%S.-)%s*$")
-  -- pas de lien : le nom tapé (sans faute, majuscules indifférentes)
-  if not id and name and name ~= "" and type(BZT_DATA) == "table" and BZT_DATA.names then
-    local want = name:gsub("[%[%]]", ""):lower()
-    for nid, n in pairs(BZT_DATA.names) do
-      if type(n) == "table" and n[1] and n[1]:lower() == want then id = nid break end
-    end
-  end
   local paid = FL.parseMoney(price)
   qty = tonumber(qty)
-  if not id or not qty or qty <= 0 or not paid then print(usage) return end
-  local total = isTotal and paid or paid * qty
+  if not (qty and qty > 0 and paid) then return nil end
+  return name ~= "" and name or nil, qty, isTotal and paid or paid * qty
+end
+
+-- nom tapé (sans faute, majuscules indifférentes) → id
+function FL.idByName(name)
+  if not (type(BZT_DATA) == "table" and BZT_DATA.names) then return nil end
+  local want = name:gsub("[%[%]]", ""):lower()
+  for nid, n in pairs(BZT_DATA.names) do
+    if type(n) == "table" and n[1] and n[1]:lower() == want then return nid end
+  end
+end
+
+function FL.manualAdd(args, id)
+  local usage = TITLE .. " : tape |cffffd100/bz ajout|r puis Maj+clic sur l'objet, la quantité et le prix payé "
+    .. "(par unité, ou ajoute « total »). Ex. : |cffffd100/bz ajout [Runecloth Bag] 20 3po|r ou "
+    .. "|cffffd100/bz ajout [Runecloth Bag] 38 30po50 total|r. Erreur : |cffffd100/bz ajout annuler|r"
+  if (args or ""):gsub("|c%x+|H.-|h.-|h|r", ""):gsub("|H.-|h.-|h", ""):lower():find("^%s*annul") then
+    return FL.manualUndo(id)
+  end
+  local name, qty, total = FL.parseLot(args)
+  if not id and name then id = FL.idByName(name) end
+  if not (id and qty and total) then print(usage) return end
   local unit = total / qty
   local f = FL.add(id, qty, total)
   if not f then print(usage) return end
@@ -3357,7 +3394,8 @@ function FL.gainsRender()
       local a = arch[i]
       local dd = date("*t", a.t)
       list[#list + 1] = { id = a.id,
-                          left = format("%s%02d/%02d %02dh%02d|r  %d x %s", GREY, dd.day, dd.month, dd.hour, dd.min, a.q, coloredName(a.id)),
+                          left = format("%s%02d/%02d %02dh%02d|r  %d x %s%s", GREY, dd.day, dd.month, dd.hour, dd.min, a.q,
+                                        coloredName(a.id), a.h and (GREY .. " · hors HV|r") or ""),
                           right = format("%s%s → %s|r  %s %s", GREY, money(a.b), money(a.s), FL.signed(a.g), FL.pct(a.g, a.b * a.q)) }
     end
   end
@@ -3655,6 +3693,8 @@ SlashCmdList.BZTERMINAL = function(msg)
   end
   if cmd:find("^ajout") then
     FL.manualAdd((msg:gsub("^%S+%s*", "")), id)
+  elseif cmd:find("^vente") then
+    FL.directSale((msg:gsub("^%S+%s*", "")), id)
   elseif id then
     if getHouse() then openItem(id) else status() end
   elseif msg == "" then
