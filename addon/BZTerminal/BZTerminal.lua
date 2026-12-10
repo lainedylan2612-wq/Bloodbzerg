@@ -1499,9 +1499,23 @@ local function createMain()
 
   local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
   title:SetPoint("TOPLEFT", 14, -12)
-  title:SetText(AMBER .. "BZ TERMINAL|r")
+  title:SetText(AMBER .. "BLOODBERG TERMINAL|r")
+  -- à droite : bouton Recharger (charge le dernier scan copié sur le PC), puis marché + fraîcheur des données
+  f.reload = button(f, "Recharger", 82, 20, function() ReloadUI() end)
+  f.reload:SetPoint("TOPRIGHT", -30, -9)
+  f.reload:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:AddLine("Charger le dernier scan")
+    GameTooltip:AddLine("Un nouveau scan arrive sur ton PC toutes les 15 min environ, mais le jeu ne le lit "
+      .. "qu'au rechargement de l'interface (comme /reload).", 1, 1, 1, true)
+    GameTooltip:AddLine(GREY .. "Le bouton s'allume quand les données ont plus de 20 min : un scan plus récent "
+      .. "est alors très probablement disponible.|r", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  f.reload:SetScript("OnLeave", function() GameTooltip:Hide() end)
   f.fresh = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  f.fresh:SetPoint("LEFT", title, "RIGHT", 12, -1)
+  f.fresh:SetPoint("RIGHT", f.reload, "LEFT", -10, 0)
+  f.fresh:SetJustifyH("RIGHT")
   -- survol de l'en-tête : détail de l'indice du marché (inflation)
   local mkHover = CreateFrame("Frame", nil, f)
   mkHover:SetAllPoints(f.fresh)
@@ -1807,10 +1821,21 @@ local function createMain()
 
   f.tab, f.offset, f.cursor, f.list, f.searchClosed = "search", 0, 1, {}, {}
   for k, b in pairs(f.tabs) do b:SetEnabled(k ~= "search") end
-  f:SetScript("OnShow", function()
+  -- en-tête droit : marché + âge des données (mis à jour toutes les 10 s) ; Recharger en orange si > 20 min
+  local function header()
     local mk = house.market
-    f.fresh:SetText(GREY .. (house.name or "") .. " · données d'il y a " .. ageText(house.ts) .. "|r"
-      .. (mk and mk.infl7 and format("   %sMarché %+.0f %% / 7 j|r", mk.infl7 >= 0 and AMBER or GREEN, mk.infl7) or ""))
+    local age = time() - house.ts
+    f.fresh:SetText((mk and mk.infl7 and format("%sMarché %+.0f %% / 7 j|r   ", mk.infl7 >= 0 and AMBER or GREEN, mk.infl7) or "")
+      .. (age > 20 * 60 and AMBER or GREY) .. format("scan de %s · il y a %s|r", date("%Hh%M", house.ts), ageText(house.ts)))
+    f.reload:SetText(age > 20 * 60 and (AMBER .. "Recharger|r") or "Recharger")
+  end
+  f:SetScript("OnShow", header)
+  local tick = 0
+  f:SetScript("OnUpdate", function(_, dt)
+    tick = tick + dt
+    if tick < 10 then return end
+    tick = 0
+    header()
   end)
   f:Hide()
   return f
