@@ -1344,8 +1344,9 @@ function selectItem(id, keepRecent)
   -- 2. cher ou pas ?
   local usual = e and e[6] and e[6] > 0 and e[6]
   local gap = selling and usual and (e[1] / usual - 1) * 100
-  d.v[2]:SetText(gap and format("%s%+.0f %%|r", gap <= -5 and GREEN or gap >= 5 and RED or GREY, gap) or GREY .. "—|r")
-  d.s[2]:SetText(usual and (GREY .. "hab. 7 j |r" .. money(usual)) or "")
+  d.v[2]:SetText(usual and money(usual) .. (gap and format(" %s%+.0f%%|r", gap <= -5 and GREEN or gap >= 5 and RED or GREY, gap) or "")
+                 or GREY .. "—|r")
+  d.s[2]:SetText("")
   -- 3. le stock est-il plus bas ou plus haut que d'habitude ?
   local now, avg = HIST.stock(pts, house.ts)
   local share = selling and now and avg and now / avg * 100
@@ -1892,7 +1893,7 @@ local function createMain()
   subHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   d.v, d.s = {}, {}
-  local labels = { "Prix actuel", "Vs habituel (7 j)", "Stock vs moy. 7 j", "Stock vendu en" }
+  local labels = { "Prix actuel", "Prix moyen 7j", "Stock vs moy. 7 j", "Stock vendu en" }
   local colW = RW / 4
   for i, txt in ipairs(labels) do
     local l = B:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -1917,7 +1918,7 @@ local function createMain()
   -- survol des cases 1 à 3 : ce que le chiffre veut dire
   for i, tip in ipairs({
     { "Prix actuel", "Prix de l'annonce la moins chère au dernier scan, et son évolution en 24 h." },
-    { "Cher ou pas ?", "Prix actuel comparé au prix habituel des 7 derniers jours.\n"
+    { "Prix moyen 7j", "Prix typique des 7 derniers jours ; le % compare le prix actuel à celui-ci.\n"
       .. GREEN .. "Vert|r : au moins 5 % moins cher. " .. RED .. "Rouge|r : au moins 5 % plus cher." },
     { "Stock en vente", "Unités en vente au dernier scan, comparées à la moyenne des 7 derniers jours.\n"
       .. GREEN .. "Vert|r : sous 80 %, le prix a plutôt tendance à monter. "
