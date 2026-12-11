@@ -2374,10 +2374,71 @@ function auto.ahFrame(name)
   if f and f.IsShown and f:IsShown() then return f end
 end
 
+-- page d'Auctionator affichée à l'écran (nil sinon, ou si Auctionator n'est pas installé)
+function auto.ator(name)
+  local f = _G[name]
+  if f and f.IsVisible and f:IsVisible() then return f end
+end
+
+-- Auctionator crée ses pages à la première ouverture de l'HV : on s'y accroche dès qu'elles existent
+function auto.hookAtor()
+  local shop, com = _G.AuctionatorShoppingFrame, _G.AuctionatorBuyCommodityFrame
+  if shop and shop.DoSearch and not auto.atorShop then
+    auto.atorShop = true
+    hooksecurefunc(shop, "DoSearch", function(_, terms, options) -- pour pouvoir relancer la même recherche
+      if terms and #terms > 0 then auto.terms, auto.options = terms, options end
+    end)
+  end
+  local box = com and com.DetailsContainer
+  if box and not auto.atorCom then
+    auto.atorCom = true
+    if box.Quantity then box.Quantity:HookScript("OnEditFocusGained", function() auto.stop("quantité") end) end
+    if box.BuyButton then box.BuyButton:HookScript("OnClick", function() auto.stop("achat") end) end
+  end
+end
+
+-- achat en cours dans Auctionator ?
+function auto.atorBuying()
+  local com = auto.ator("AuctionatorBuyCommodityFrame")
+  if com then
+    if com.waitingForPurchase then return "achat en cours" end
+    for _, name in ipairs({ "FinalConfirmationDialog", "QuantityCheckConfirmationDialog", "WidePriceRangeWarningDialog" }) do
+      if com[name] and com[name]:IsShown() then return "confirmation d'achat" end
+    end
+    local q = com.DetailsContainer and com.DetailsContainer.Quantity
+    if q and q:HasFocus() then return "quantité" end
+    -- quantité changée en cliquant une ligne d'annonce
+    local item, qty = com.expectedItemID, com.selectedQuantity
+    if auto.atorItem == item and auto.atorQty ~= qty then return "quantité" end
+    auto.atorItem, auto.atorQty = item, qty
+  end
+  local it = auto.ator("AuctionatorBuyItemFrame")
+  if it and it.BuyDialog and it.BuyDialog:IsShown() then return "confirmation d'achat" end
+end
+
+-- rafraîchit la page d'Auctionator. nil = Auctionator pas affiché, false = pas prêt (on réessaie), true = fait
+function auto.atorRefresh()
+  local f = auto.ator("AuctionatorBuyCommodityFrame") or auto.ator("AuctionatorBuyItemFrame")
+  if f then
+    f:Search()
+    return true
+  end
+  local shop = auto.ator("AuctionatorShoppingFrame")
+  if not shop then return nil end
+  if shop.searchRunning then return false end -- recherche pas finie : on attend
+  for _, d in ipairs(shop.dialogs or {}) do
+    if d:IsShown() then return false end -- fenêtre d'édition de liste ouverte : on ne touche à rien
+  end
+  if auto.terms then shop:DoSearch(auto.terms, auto.options) end
+  return true
+end
+
 -- quelque chose est en train d'être acheté : on arrête
 function auto.buying()
   local ah = AuctionHouseFrame
   if not ah then return end
+  local why = auto.atorBuying()
+  if why then return why end
   if ah.BuyDialog and ah.BuyDialog:IsShown() then return "confirmation d'achat" end
   local c = auto.ahFrame("CommoditiesBuyFrame")
   local box = c and c.BuyDisplay and c.BuyDisplay.QuantityInput and c.BuyDisplay.QuantityInput.InputBox
@@ -2418,6 +2479,8 @@ end
 -- rafraîchit la page affichée avec le bouton « actualiser » de l'HV elle-même
 function auto.refresh()
   if AHC and AHC.IsThrottledMessageSystemReady and not AHC.IsThrottledMessageSystemReady() then return false end
+  local done = auto.atorRefresh()
+  if done ~= nil then return done end
   for _, name in ipairs({ "CommoditiesBuyFrame", "ItemBuyFrame", "BrowseResultsFrame" }) do
     local f = auto.ahFrame(name)
     local rb = f and f.ItemList and f.ItemList.RefreshFrame and f.ItemList.RefreshFrame.RefreshButton
@@ -2433,6 +2496,8 @@ end
 function auto.toggle()
   if auto.on then auto.stop() auto.label() return end
   auto.hooks()
+  auto.hookAtor()
+  auto.atorItem, auto.atorQty = nil, nil
   auto.on = true
   auto.next = GetTime() + (initSaved().autoPeriod or auto.PERIOD)
   auto.label()
@@ -2450,6 +2515,7 @@ function auto.open()
       acc = acc + dt
       if acc < 0.1 then return end
       acc = 0
+      auto.hookAtor()
       if not auto.on then return end
       local why = auto.buying()
       if why then auto.stop(why) return end
