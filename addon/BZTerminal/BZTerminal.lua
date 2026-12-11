@@ -49,11 +49,6 @@ local function ageText(ts)
   return format("%d h %02d", floor(m / 60), m % 60)
 end
 
-local function pctText(p)
-  if not p then return "" end
-  return format("%s%+.1f%%|r", p >= 0 and GREEN or RED, p)
-end
-
 local function pickHouse()
   if type(BZT_DATA) ~= "table" or type(BZT_DATA.houses) ~= "table" then return nil end
   local faction, first = UnitFactionGroup("player"), nil
@@ -189,6 +184,25 @@ function HIST.parse(hh, id)
     end
   end
   return pts
+end
+
+-- stock au dernier scan et moyenne des 7 jours d'avant ; nil si l'objet n'était pas en vente ou trop peu de relevés
+function HIST.stock(pts, ts)
+  local last = pts and pts[#pts]
+  if not (last and last.stock and last.t >= ts - 1800) then return nil end
+  local sum, n = 0, 0
+  for i = 1, #pts - 1 do
+    local p = pts[i]
+    if p.stock and p.t >= ts - 7 * 86400 then sum, n = sum + p.stock, n + 1 end
+  end
+  return last.stock, n >= 24 and sum > 0 and sum / n or nil
+end
+
+-- 950 -> 950, 12345 -> 12,3k
+function HIST.short(n)
+  if n >= 1e6 then return (format("%.1fM", n / 1e6):gsub("%.", ",")) end
+  if n >= 1e4 then return (format("%.1fk", n / 1e3):gsub("%.", ",")) end
+  return format("%d", math.floor(n + 0.5))
 end
 
 local function parseHistory(h, id)
@@ -1319,31 +1333,36 @@ function selectItem(id, keepRecent)
   d.star:SetAlpha(saved.fav[id] and 1 or 0.35)
 
   local e = entry(id)
-  local mk = house.market
   local pts = parseHistory(house, id)
 
-  -- chiffres clés : valeur + petite ligne de contexte
-  d.v[1]:SetText(e and e[1] and money(e[1]) or GREY .. "pas en vente|r")
+  -- chiffres clés : une question par case ; couleurs du point de vue de l'acheteur (vert = bas, rouge = haut)
+  local selling = e and e[1]
+  -- 1. combien ça coûte ?
+  d.v[1]:SetText(selling and money(e[1]) or GREY .. "pas en vente|r")
   local c24 = change24(e)
-  d.s[1]:SetText(c24 and (GREY .. "24 h |r" .. pctText(c24)) or "")
-  d.v[2]:SetText(money(e and e[6]))
-  d.s[2]:SetText(e and e[1] and e[6] and e[6] > 0
-                 and (GREY .. "actuel |r" .. pctText((e[1] / e[6] - 1) * 100)) or "")
-  local c7
-  if e and e[1] and pts then
-    for _, p in ipairs(pts) do
-      if p.t >= house.ts - 7 * 86400 then
-        if p.min and p.min > 0 then c7 = (e[1] / p.min - 1) * 100 end
-        break
-      end
-    end
-  end
-  d.v[3]:SetText(c7 and pctText(c7) or GREY .. "—|r")
-  d.s[3]:SetText(mk and mk.infl7 and format("%smarché %+.0f %%|r", GREY, mk.infl7) or "")
-  local lq = e and e[7] and LIQ[e[7]]
-  d.v[4]:SetText(lq and (lq[2] .. lq[1] .. "|r") or GREY .. "—|r")
+  d.s[1]:SetText(c24 and format("%s%+.0f %% en 24 h|r", GREY, c24) or "")
+  -- 2. cher ou pas ?
+  local usual = e and e[6] and e[6] > 0 and e[6]
+  local gap = selling and usual and (e[1] / usual - 1) * 100
+  d.v[2]:SetText(gap and format("%s%+.0f %%|r", gap <= -5 and GREEN or gap >= 5 and RED or GREY, gap) or GREY .. "—|r")
+  d.s[2]:SetText(usual and (GREY .. "habituel 7 j |r" .. money(usual)) or "")
+  -- 3. le stock est-il plus bas ou plus haut que d'habitude ?
+  local now, avg = HIST.stock(pts, house.ts)
+  local share = selling and now and avg and now / avg * 100
+  d.v[3]:SetText(share and format("%s%.0f %%|r", share < 80 and GREEN or share > 125 and RED or GREY, share) or GREY .. "—|r")
+  d.s[3]:SetText(share and format("%s%s (moy. %s)|r", GREY, HIST.short(now), HIST.short(avg)) or "")
+  -- 4. en combien de temps le stock actuel part-il ?
   local perDay = e and e[8] and e[8] / 10
-  d.s[4]:SetText(perDay and (GREY .. (perDay < 1 and "< 1 vente/j" or format("~%d ventes/j", floor(perDay + 0.5))) .. "|r") or "")
+  local left = GREY .. "—|r"
+  if perDay and perDay <= 0 then
+    left = GREY .. "aucune vente|r"
+  elseif perDay and selling and now then
+    local n = now / perDay
+    left = n > 30 and "> 30 jours" or n >= 2 and format("~%.0f jours", n)
+           or n >= 1 / 24 and format("~%.0f h", n * 24) or "< 1 h"
+  end
+  d.v[4]:SetText(left)
+  d.s[4]:SetText(perDay and perDay > 0 and format("%s%s vendus/j|r", GREY, perDay < 1 and "< 1" or "~" .. HIST.short(perDay)) or "")
 
   -- badges courts ; le détail est dans l'infobulle (survol)
   local chips, tips = {}, {}
@@ -1873,7 +1892,7 @@ local function createMain()
   subHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   d.v, d.s = {}, {}
-  local labels = { "Prix min", "Prix habituel (7 j)", "Évolution 7 j", "Liquidité" }
+  local labels = { "Prix actuel", "Vs prix habituel (7 j)", "Stock vs moyenne 7 j", "Stock vendu en" }
   local colW = RW / 4
   for i, txt in ipairs(labels) do
     local l = B:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -1885,12 +1904,38 @@ local function createMain()
     local s = B:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     s:SetPoint("TOPLEFT", v, "BOTTOMLEFT", 0, -2)
     d.s[i] = s
+    for _, fs in ipairs({ l, v, s }) do -- jamais par-dessus la case voisine
+      fs:SetWidth(colW - 6)
+      fs:SetJustifyH("LEFT")
+      fs:SetWordWrap(false)
+    end
   end
   local sep = B:CreateTexture(nil, "BORDER")
   sep:SetColorTexture(1, 1, 1, 0.08)
   sep:SetPoint("TOPLEFT", 0, -102)
   sep:SetSize(RW, 1)
-  -- survol de la case Liquidité : les chiffres derrière la note
+  -- survol des cases 1 à 3 : ce que le chiffre veut dire
+  for i, tip in ipairs({
+    { "Prix actuel", "Prix de l'annonce la moins chère au dernier scan, et son évolution en 24 h." },
+    { "Cher ou pas ?", "Prix actuel comparé au prix habituel des 7 derniers jours.\n"
+      .. GREEN .. "Vert|r : au moins 5 % moins cher. " .. RED .. "Rouge|r : au moins 5 % plus cher." },
+    { "Stock en vente", "Unités en vente au dernier scan, comparées à la moyenne des 7 derniers jours.\n"
+      .. GREEN .. "Vert|r : sous 80 %, le prix a plutôt tendance à monter. "
+      .. RED .. "Rouge|r : au-dessus de 125 %, il a plutôt tendance à baisser." },
+  }) do
+    local h = CreateFrame("Frame", nil, B)
+    h:SetPoint("TOPLEFT", (i - 1) * colW, -50)
+    h:SetSize(colW, 50)
+    h:EnableMouse(true)
+    h:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:AddLine(tip[1])
+      GameTooltip:AddLine(tip[2], 1, 1, 1, true)
+      GameTooltip:Show()
+    end)
+    h:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  end
+  -- survol de la case 4 : vitesse de vente et liquidité
   local lqHover = CreateFrame("Frame", nil, B)
   lqHover:SetPoint("TOPLEFT", 3 * colW, -50)
   lqHover:SetSize(colW, 50)
@@ -1899,10 +1944,12 @@ local function createMain()
     local e = f.current and entry(f.current)
     if not (e and e[7]) then return end
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:AddLine("Liquidité sur 7 jours")
+    GameTooltip:AddLine("Vitesse de vente")
+    GameTooltip:AddLine("Temps pour vendre tout le stock en vente, au rythme actuel et sans nouvelle annonce.", 1, 1, 1, true)
+    if LIQ[e[7]] then GameTooltip:AddDoubleLine("Liquidité", LIQ[e[7]][2] .. LIQ[e[7]][1] .. "|r", 1, 1, 1) end
     if e[8] then
       local perDay = e[8] / 10
-      GameTooltip:AddDoubleLine("Ventes estimées", (perDay < 1 and "< 1" or format("~%d", floor(perDay + 0.5))) .. " / jour",
+      GameTooltip:AddDoubleLine("Unités vendues (estimation)", (perDay < 1 and "< 1" or format("~%d", floor(perDay + 0.5))) .. " / jour",
                                 1, 1, 1, 1, 1, 1)
       GameTooltip:AddDoubleLine("Vendu dans", e[9] .. " % des tranches de 6 h", 1, 1, 1, 1, 1, 1)
       GameTooltip:AddDoubleLine("Stock moyen en vente", tostring(e[10]), 1, 1, 1, 1, 1, 1)
