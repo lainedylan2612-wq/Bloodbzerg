@@ -147,6 +147,58 @@ def refuges(con, ah, now, current, liq, ana):
     return out, (1 + mk[0]) * (1 + mk[1]) - 1
 
 
+# ------------------------------------------------------------------ pénurie (choc d'offre)
+# Test du 11/12/2026 (11 jours de relevés horaires, 5,5 jours testables, une seule période d'inflation) :
+# consommable dont le stock est tombé sous 50 % de sa moyenne 7 j, avec moins de 30 % des annonces habituelles
+# et un prix pas encore monté (≤ +5 % vs 7 j) → rentable 24 h plus tard (hausse > 5,3 %, commission couverte)
+# dans 76 % des cas, perte de plus de 5 % dans 8 %. À REVÉRIFIER avec plus de recul (voir la mémoire du projet).
+SHORT_STOCK = 0.5       # stock en vente / moyenne 7 j
+SHORT_SELLERS = 0.3     # annonces / moyenne 7 j
+SHORT_MAX_RISE = 0.05   # prix (médiane du min sur 3 h) vs médiane des 7 j : pas encore monté
+SHORT_MIN_GOLD = 50 * 10000
+SHORT_MIN_OBS = 100     # relevés sur 7 j
+SHORT_MIN_AGE = 5 * 86400
+
+
+def shortages(con, ah, now, liq):
+    """{id: (stock / moyenne 7 j, annonces / moyenne 7 j)} des consommables en pénurie (règle ci-dessus).
+    Seuls les objets encore en vente au dernier relevé comptent (sinon rien à acheter)."""
+    cons = {r[0] for r in con.execute("SELECT id FROM items WHERE class_id=0")}
+    rows = defaultdict(list)
+    for iid, ts, mn, q, na in con.execute(
+            """SELECT item_id, ts, min_unit, qty, n_auctions FROM item_stats
+               WHERE ah_key=? AND ts>=? AND min_unit>0 ORDER BY ts""", (ah, now - 7 * 86400)):
+        if iid in cons:
+            rows[iid].append((ts, mn, q or 0, na or 0))
+    out = {}
+    for iid, v in rows.items():
+        if len(v) < SHORT_MIN_OBS + 1 or v[-1][0] < now - 1800:
+            continue
+        past, cur = v[:-1], v[-1]
+        avg_q = sum(x[2] for x in past) / len(past)
+        avg_n = sum(x[3] for x in past) / len(past)
+        if avg_q <= 0 or avg_n <= 0:
+            continue
+        r, nr = cur[2] / avg_q, cur[3] / avg_n
+        if r >= SHORT_STOCK or nr >= SHORT_SELLERS:
+            continue
+        recent = [x[1] for x in v if x[0] >= now - 3 * 3600]
+        before = [x[1] for x in v if x[0] < now - 3 * 3600]
+        if not recent or not before:
+            continue
+        price = statistics.median(recent)
+        if price / statistics.median(before) - 1 > SHORT_MAX_RISE:
+            continue
+        lq = liq.get(iid)
+        if not lq or lq[1] * price < SHORT_MIN_GOLD:
+            continue
+        first = con.execute("SELECT MIN(ts) FROM item_stats WHERE ah_key=? AND item_id=?", (ah, iid)).fetchone()[0]
+        if first is None or now - first < SHORT_MIN_AGE:  # objet trop récent dans la base : moyenne 7 j incomplète
+            continue
+        out[iid] = (r, nr)
+    return out
+
+
 # ------------------------------------------------------------------ volatilité, affaires, choc d'offre
 
 SIGMA_FLOOR = 0.05      # volatilité minimale (5 %) : un objet ultra stable ne déclenche pas d'affaire pour 1 pc

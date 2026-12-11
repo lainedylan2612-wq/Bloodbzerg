@@ -1165,9 +1165,10 @@ local function listItems()
                 house.refm and format(" (marché %+.0f %%/14 j)", house.refm) or ""))
   elseif tab == "deals" then
     -- décrochages : par gain net par unité (après commission)
-    local drops, slides = {}, {}
+    local drops, slides, shorts = {}, {}, {}
     for id, e in pairs(house.items) do
       local kind, ref = dealInfo(e)
+      if e[17] and e[1] then shorts[#shorts + 1] = { id = id, gold = (e[8] or 0) * e[1], stock = e[17] } end
       if kind == 1 then
         drops[#drops + 1] = { id = id, gain = ref * AH_CUT - e[1], pct = (1 - e[1] / ref) * 100 }
       elseif kind == 2 then
@@ -1175,11 +1176,23 @@ local function listItems()
       end
     end
     table.sort(drops, function(a, b) if a.gain ~= b.gain then return a.gain > b.gain end return a.id < b.id end)
+    local closed = initSaved().dealClosed
+    -- pénuries (voir bz/market.py shortages) : groupe ouvert par défaut, en tête ; gros marchés d'abord
+    if #shorts > 0 then
+      table.sort(shorts, function(a, b) if a.gold ~= b.gold then return a.gold > b.gold end return a.id < b.id end)
+      local shut = closed.shortClosed
+      out[#out + 1] = { header = "shortClosed", text = format("%s%s Pénurie : le prix remonte souvent|r %s(%d)|r", GREEN,
+                                                             shut and "+" or "-", GREY, #shorts) }
+      if not shut then
+        for _, sh in ipairs(shorts) do
+          out[#out + 1] = { id = sh.id, right = priceOf(sh.id) .. format(" %sstock %d%%|r", GREEN, sh.stock) }
+        end
+      end
+    end
     local rows = {}
     for _, d in ipairs(drops) do
       rows[#rows + 1] = { id = d.id, right = priceOf(d.id) .. format(" %s-%d%%|r", GREEN, floor(d.pct + 0.5)) }
     end
-    local closed = initSaved().dealClosed
     addGrouped(out, rows, closed) -- par type ; dans chaque type : les plus gros gains par unité d'abord
     -- baisses continues : pas des occasions d'achat (le prix peut continuer de chuter) : groupe à part, replié
     if #slides > 0 then
@@ -1193,8 +1206,9 @@ local function listItems()
         end
       end
     end
-    main.count:SetText(#drops + #slides == 0 and GREY .. "Pas d'affaire repérée pour l'instant.|r"
-                       or format("%s%d décrochage%s|r · %s%d en baisse|r %s(groupe en bas)|r", GREEN, #drops,
+    main.count:SetText(#drops + #slides + #shorts == 0 and GREY .. "Pas d'affaire repérée pour l'instant.|r"
+                       or format("%s%d pénurie%s|r · %s%d décrochage%s|r · %s%d en baisse|r %s(groupe en bas)|r",
+                                 GREEN, #shorts, #shorts > 1 and "s" or "", GREEN, #drops,
                                  #drops > 1 and "s" or "", AMBER, #slides, GREY))
   else
     local text = main.search:GetText() or ""
@@ -1342,6 +1356,12 @@ function selectItem(id, keepRecent)
   elseif kind == 2 then
     chips[#chips + 1] = AMBER .. "Baisse continue|r"
     tips[#tips + 1] = { AMBER .. "Baisse continue|r", "Le prix baisse depuis plusieurs jours : il peut continuer. Prudence avant d'acheter." }
+  end
+  if e and e[17] then
+    chips[#chips + 1] = GREEN .. "Pénurie|r"
+    tips[#tips + 1] = { GREEN .. "Pénurie|r", format("Stock à %d %% de sa moyenne des 7 jours, %d %% des annonces habituelles, "
+      .. "et le prix n'a pas encore monté. Test du 11/12 : le prix a couvert la commission 24 h plus tard dans 3 cas sur 4 "
+      .. "(perte de plus de 5 %% dans moins d'un cas sur 10). Peu de recul : à confirmer.", e[17], e[18] or 0) }
   end
   if isRefuge(e) then
     chips[#chips + 1] = "|cff73a6ffRefuge|r"
