@@ -1339,8 +1339,7 @@ function selectItem(id, keepRecent)
   local selling = e and e[1]
   -- 1. combien ça coûte ?
   d.v[1]:SetText(selling and money(e[1]) or GREY .. "pas en vente|r")
-  local c24 = change24(e)
-  d.s[1]:SetText(c24 and format("%s%+.0f %% en 24 h|r", GREY, c24) or "")
+  d.s[1]:SetText("")
   -- 2. cher ou pas ?
   local usual = e and e[6] and e[6] > 0 and e[6]
   local gap = selling and usual and (e[1] / usual - 1) * 100
@@ -1918,7 +1917,7 @@ local function createMain()
   sep:SetSize(RW, 1)
   -- survol des cases 1 à 3 : ce que le chiffre veut dire
   for i, tip in ipairs({
-    { "Prix actuel", "Prix de l'annonce la moins chère au dernier scan, et son évolution en 24 h." },
+    { "Prix actuel", "Prix de l'annonce la moins chère au dernier scan." },
     { "Prix moyen 7j", "Prix typique des 7 derniers jours ; le % compare le prix actuel à celui-ci.\n"
       .. GREEN .. "Vert|r : au moins 5 % moins cher. " .. RED .. "Rouge|r : au moins 5 % plus cher." },
     { "Stock en vente", "Unités en vente au dernier scan, comparées à la moyenne des 7 derniers jours.\n"
