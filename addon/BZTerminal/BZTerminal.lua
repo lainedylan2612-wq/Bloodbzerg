@@ -1894,10 +1894,11 @@ local function createMain()
 
   d.v, d.s = {}, {}
   local labels = { "Prix actuel", "Prix moyen 7j", "Stock vs moy. 7 j", "Stock vendu en" }
-  local colW = RW / 4
+  -- colonnes : la 2e (prix + %) est plus large
+  local colX = { 0, RW * 0.215, RW * 0.5, RW * 0.755, RW }
   for i, txt in ipairs(labels) do
     local l = B:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    l:SetPoint("TOPLEFT", (i - 1) * colW, -54)
+    l:SetPoint("TOPLEFT", colX[i], -54)
     l:SetText(txt)
     local v = B:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     v:SetPoint("TOPLEFT", l, "BOTTOMLEFT", 0, -3)
@@ -1906,7 +1907,7 @@ local function createMain()
     s:SetPoint("TOPLEFT", v, "BOTTOMLEFT", 0, -2)
     d.s[i] = s
     for _, fs in ipairs({ l, v, s }) do -- jamais par-dessus la case voisine
-      fs:SetWidth(colW - 6)
+      fs:SetWidth(colX[i + 1] - colX[i] - 6)
       fs:SetJustifyH("LEFT")
       fs:SetWordWrap(false)
     end
@@ -1925,8 +1926,8 @@ local function createMain()
       .. RED .. "Rouge|r : au-dessus de 125 %, il a plutôt tendance à baisser." },
   }) do
     local h = CreateFrame("Frame", nil, B)
-    h:SetPoint("TOPLEFT", (i - 1) * colW, -50)
-    h:SetSize(colW, 50)
+    h:SetPoint("TOPLEFT", colX[i], -50)
+    h:SetSize(colX[i + 1] - colX[i], 50)
     h:EnableMouse(true)
     h:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
@@ -1938,8 +1939,8 @@ local function createMain()
   end
   -- survol de la case 4 : vitesse de vente et liquidité
   local lqHover = CreateFrame("Frame", nil, B)
-  lqHover:SetPoint("TOPLEFT", 3 * colW, -50)
-  lqHover:SetSize(colW, 50)
+  lqHover:SetPoint("TOPLEFT", colX[4], -50)
+  lqHover:SetSize(colX[5] - colX[4], 50)
   lqHover:EnableMouse(true)
   lqHover:SetScript("OnEnter", function(self)
     local e = f.current and entry(f.current)
