@@ -1345,7 +1345,7 @@ function selectItem(id, keepRecent)
   local usual = e and e[6] and e[6] > 0 and e[6]
   local gap = selling and usual and (e[1] / usual - 1) * 100
   d.v[2]:SetText(gap and format("%s%+.0f %%|r", gap <= -5 and GREEN or gap >= 5 and RED or GREY, gap) or GREY .. "—|r")
-  d.s[2]:SetText(usual and (GREY .. "habituel 7 j |r" .. money(usual)) or "")
+  d.s[2]:SetText(usual and (GREY .. "hab. 7 j |r" .. money(usual)) or "")
   -- 3. le stock est-il plus bas ou plus haut que d'habitude ?
   local now, avg = HIST.stock(pts, house.ts)
   local share = selling and now and avg and now / avg * 100
@@ -1892,7 +1892,7 @@ local function createMain()
   subHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   d.v, d.s = {}, {}
-  local labels = { "Prix actuel", "Vs prix habituel (7 j)", "Stock vs moyenne 7 j", "Stock vendu en" }
+  local labels = { "Prix actuel", "Vs habituel (7 j)", "Stock vs moy. 7 j", "Stock vendu en" }
   local colW = RW / 4
   for i, txt in ipairs(labels) do
     local l = B:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
