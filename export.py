@@ -131,6 +131,21 @@ def typical_min(con, ah, now, days=7):
     return out
 
 
+SPIKE_RATIO = 2   # un point plus de 2 fois au-dessus de ses deux voisins est un pic
+
+
+def drop_spikes(rows):
+    """Retire les pics isolés du prix (rows = [[ts, prix, stock], ...], modifié sur place).
+    Quand quelqu'un rachète tout le stock, il ne reste qu'une poignée d'annonces hors de prix
+    pendant une heure (ex. Fel Leather à 4 po au lieu de 0,11 po) : ce n'est pas le prix du marché.
+    Un point plus de SPIKE_RATIO fois au-dessus de ses deux voisins reprend le prix du point
+    précédent. Les creux sont gardés (ce sont de vraies affaires), le dernier point (prix actuel) aussi."""
+    prices = [r[1] for r in rows]
+    for i in range(1, len(rows) - 1):
+        if prices[i] > SPIKE_RATIO * max(prices[i - 1], prices[i + 1]):
+            rows[i][1] = rows[i - 1][1]
+
+
 def addon_history(con, ah, now):
     """Historique compact par objet : "age:min:stock;..." en base 36, du plus ancien au plus récent.
     age = heures avant `now` ; créneaux de plus en plus larges avec l'âge (voir ADDON_STEPS).
@@ -152,12 +167,16 @@ def addon_history(con, ah, now):
     for iid, buckets in pts.items():
         if len(buckets) < 2:
             continue
-        out = []
-        pa = pm = ps = None
+        rows = []
         for (step, _), (ts, mins, qtys) in sorted(buckets.items(), key=lambda kv: kv[1][0]):
             # créneaux courts : le plus bas ; créneaux longs : la médiane (niveau typique, pas un creux isolé)
             mn = min(mins) if step <= 86400 else sorted(mins)[len(mins) // 2]
             st = sorted(qtys)[len(qtys) // 2] if qtys else None
+            rows.append([ts, mn, st])
+        drop_spikes(rows)
+        out = []
+        pa = pm = ps = None
+        for ts, mn, st in rows:
             age = round((now - ts) / 3600)
             fa = "" if pa is not None and age == pa - 1 else b36(age)
             fm = "" if mn == pm else b36(mn)
