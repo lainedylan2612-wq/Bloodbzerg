@@ -747,6 +747,38 @@ local function drawDays(ch, t0, t1)
   end
 end
 
+-- vues longues : regroupe les relevés en tranches égales (3 pixels au moins par tranche). Sinon les points
+-- horaires récents, à moins d'un pixel les uns des autres, se superposent. Prix et stock : médiane de la tranche.
+-- Le dernier point (prix actuel) est gardé tel quel.
+local SLOTS = { 3, 6, 12, 24, 72, 168, 336, 720 } -- heures
+function HIST.group(view, w)
+  local hours = (view[#view].t - view[1].t) / 3600
+  if hours <= 240 then return view end -- jusqu'à 10 jours : tous les points
+  local step = SLOTS[#SLOTS]
+  for _, s in ipairs(SLOTS) do
+    if hours / s * 3 <= w then step = s break end
+  end
+  step = step * 3600
+  local function median(v)
+    table.sort(v)
+    return v[math.ceil(#v / 2)]
+  end
+  local out, last, i = {}, view[#view], 1
+  while i < #view do
+    local slot, t, mins, stocks, n = floor((last.t - view[i].t) / step), 0, {}, {}, 0
+    while i < #view and floor((last.t - view[i].t) / step) == slot do
+      local p = view[i]
+      t, n, mins[#mins + 1], stocks[#stocks + 1] = t + p.t, n + 1, p.min, p.stock
+      i = i + 1
+    end
+    if slot > 0 or #out == 0 then -- la dernière tranche est représentée par le prix actuel
+      out[#out + 1] = { t = t / n, min = median(mins), stock = median(stocks) }
+    end
+  end
+  out[#out + 1] = last
+  return out
+end
+
 -- dessine les `days` derniers jours ; renvoie la variation du prix min sur la période
 local function renderChart(ch, pts, days, sigma)
   -- days = 0 : tout l'historique
@@ -759,6 +791,7 @@ local function renderChart(ch, pts, days, sigma)
   for _, p in ipairs(pts or {}) do
     if p.t >= tmin then view[#view + 1] = p end
   end
+  if #view >= 2 then view = HIST.group(view, ch.w) end
   ch.view = view
   local ok = #view >= 2
   for _, w in ipairs(ch.axis) do w:SetShown(ok) end
