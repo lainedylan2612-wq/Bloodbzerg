@@ -27,7 +27,7 @@ local MUTE = 1800        -- après « Ignorer » ou un achat : silence 30 min, s
 local HOURS = { 2, 8, 24 }
 local CHART_DAYS = { { 2, "48 h" }, { 7, "7 j" }, { 30, "30 j" } }
 
-local B = { live = {}, bags = {}, list = {}, signals = {}, view = "signals", offset = 0, tries = {}, good = 0, goodWeek = 0, muted = {}, low = {} }
+local B = { live = {}, bags = {}, list = {}, signals = {}, view = "signals", offset = 0, tries = {}, good = 0, goodWeek = 0, muted = {}, low = {}, custom = {} }
 BZ.Bloodberg = B
 
 -- ===================================================================== lecture en direct
@@ -213,11 +213,13 @@ function B.plan(id, count, asks, hour)
   end
   -- quantité : ce qui peut se vendre dans la journée, moins ce que j'ai déjà en vente
   local cap = daily > 0 and max(1, ceil(daily * SELL_SHARE)) or count
+  local f = BZ.FL.of(id)
+  if f then cap = min(cap, f.qty) end -- pas plus que le stock suivi : le reste du sac est à toi
   p.qty = max(1, min(count, cap - mine))
   p.mine = mine
   if not p.price then p.kind = "none"; p.why = table.concat(why, " ") return p end
 
-  local n, f, wk, wday = BZ.NS.of(id), BZ.FL.of(id), BZ.NS.week(id), B.wday()
+  local n, wk, wday = BZ.NS.of(id), BZ.NS.week(id), B.wday()
   local ratio = usual and usual > 0 and p.price / usual or nil
   local be = f and BZ.FL.breakEven(BZ.FL.avg(f))
   local vendor = select(11, BZ.getInfo(id)) or 0
@@ -227,7 +229,7 @@ function B.plan(id, count, asks, hour)
     table.insert(why, 1, format("Un marchand PNJ t'en donne %s, autant ou plus que l'HV.", money(vendor)))
   elseif mine > 0 and mine >= cap then
     p.kind = "posted"
-    table.insert(why, 1, format("Tu en as déjà %d en vente, assez pour une journée : garde le reste.", mine))
+    table.insert(why, 1, format("Tu en as déjà %d en vente, ça suffit pour l'instant : garde le reste.", mine))
   elseif be and p.price < be then
     p.kind = "loss"
     table.insert(why, 1, format("Tu l'as payé %s : il faut %s pour ne rien perdre.", money(BZ.FL.avg(f)), money(be)))
@@ -270,12 +272,13 @@ end
 
 -- ===================================================================== sacs
 
+-- seulement les objets suivis dans « Revente » (achetés pour être revendus), pas le reste des sacs
 function B.scanBags()
   local C, byId, out = C_Container, {}, {}
   for bag = 0, (NUM_TOTAL_EQUIPPED_BAG_SLOTS or 5) do
     for slot = 1, C.GetContainerNumSlots(bag) or 0 do
       local it = C.GetContainerItemInfo(bag, slot)
-      if it and it.itemID and not it.isBound then
+      if it and it.itemID and not it.isBound and BZ.FL.of(it.itemID) then
         local id = it.itemID
         local class = BZ.classOf(id)
         local loc = ItemLocation:CreateFromBagAndSlot(bag, slot)
@@ -354,10 +357,8 @@ function B.want(s)
   return s.qty - (f and f.qty or 0)
 end
 
--- ce qu'il faut acheter tout de suite pour cet objet : { id, q, unit, total, target, auction }, nil = rien
-function B.snipe(s)
-  local l, want = B.live[s.id], B.want(s)
-  if not l or want <= 0 or not B.isOpen(s) or B.gone(s) then return nil end
+-- `want` unités au plus, de la moins chère à la plus chère, jamais au-dessus du prix max
+local function fill(s, l, want)
   local q, total, auction = 0, 0, nil
   for _, a in ipairs(l.asks) do
     if a.p > s.top or q >= want then break end
@@ -367,8 +368,20 @@ function B.snipe(s)
       if not l.commodity then break end -- objet non empilable : annonce par annonce
     end
   end
+  return q, total, auction
+end
+
+-- ce qu'il faut acheter tout de suite pour cet objet : { id, q, unit, total, target, auction }, nil = rien ;
+-- custom = quantité tapée dans l'alerte (l'affaire est toujours jugée sur la quantité conseillée)
+function B.snipe(s, custom)
+  local l, want = B.live[s.id], B.want(s)
+  if not l or want <= 0 or not B.isOpen(s) or B.gone(s) then return nil end
+  local q, total, auction = fill(s, l, want)
   if q == 0 or s.target * BZ.AH_CUT * q - total < MIN_GAIN or not l.commodity and not auction then return nil end
+  local advised = q
+  if custom and l.commodity then q, total = fill(s, l, custom) end
   return { id = s.id, q = q, total = total, unit = total / q, target = s.target, top = s.top, why = s.why, signal = s,
+           advised = advised, short = custom and l.commodity and q < custom, first = select(2, fill(s, l, 1)),
            commodity = l.commodity, auction = not l.commodity and auction or nil }
 end
 
@@ -393,20 +406,23 @@ function B.checkAlert()
   for _, a in ipairs(B.alerts or {}) do known[a.id] = a end
   if BZ.saved().bbAlerts ~= false then
     for _, s in ipairs(B.signals) do
-      local a = (s.week or not s.low or BZ.saved().bbAlerts == "all") and not seen[s.id] and B.snipe(s)
+      local a = (s.week or not s.low or BZ.saved().bbAlerts == "all") and not seen[s.id] and B.snipe(s, B.custom[s.id])
       if a and not B.isMuted(a.id, a.unit) then
         seen[a.id] = true -- un objet des deux listes ne donne qu'une alerte
         a.gain = (a.target * BZ.AH_CUT - a.unit) * a.q
         local k = known[a.id]
         if k then
           a.order = k.order
-          a.better = a.unit < k.unit * 0.99 and GetTime() + 15 or k.better -- prix encore plus bas : signalé 15 s
+          a.better = a.first < k.first * 0.99 and GetTime() + 15 or k.better -- prix encore plus bas : signalé 15 s
           list[#list + 1] = a
         else
           fresh[#fresh + 1] = a
         end
       end
     end
+  end
+  for id in pairs(B.custom) do -- alerte terminée : la quantité tapée est oubliée
+    if not seen[id] and B.live[id] then B.custom[id] = nil end
   end
   table.sort(fresh, function(a, b) if a.gain ~= b.gain then return a.gain > b.gain end return a.id < b.id end)
   for _, a in ipairs(fresh) do
@@ -445,7 +461,15 @@ function B.navAlert(d)
   B.renderAlert()
 end
 
-function B.mute(a) B.muted[a.id] = { p = a.unit, t = GetTime() } end
+function B.mute(a) B.muted[a.id], B.custom[a.id] = { p = a.unit, t = GetTime() }, nil end
+
+-- quantité tapée dans l'alerte ; vide ou 0 = quantité conseillée
+function B.setQty(text)
+  local a, n = B.alert, tonumber(text)
+  if B.buy or not a or not a.commodity then return end
+  B.custom[a.id] = n and n >= 1 and floor(n) or nil
+  B.checkAlert()
+end
 
 function B.ignore()
   if B.buy then
@@ -607,7 +631,27 @@ function B.createAlert()
   w.icon = B.iconButton(w, 40)
   w.icon:SetPoint("TOPLEFT", 13, -35)
   w.name = line("GameFontNormalLarge", 290, "LEFT", "TOPLEFT", 64, -35)
-  w.price = line("GameFontHighlight", 290, "LEFT", "TOPLEFT", 64, -57)
+  w.qty = CreateFrame("EditBox", nil, w, "InputBoxTemplate")
+  w.qty:SetSize(48, 20)
+  w.qty:SetPoint("TOPLEFT", 70, -54)
+  w.qty:SetAutoFocus(false)
+  w.qty:SetNumeric(true)
+  w.qty:SetMaxLetters(5)
+  w.qty:SetScript("OnTextChanged", function(self, user) if user then B.setQty(self:GetText()) end end)
+  w.qty:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+  w.qty:SetScript("OnEscapePressed", function(self) B.setQty(""); self:ClearFocus() end)
+  w.qty:SetScript("OnEditFocusLost", function() B.renderAlert() end)
+  w.qty:SetScript("OnEnter", function(self)
+    local a = B.alert
+    if not a then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Quantité à acheter")
+    GameTooltip:AddLine(format("Conseillé : %d. Disponible sous ton prix max : %d.", a.advised, (B.check(a.signal)) or 0), 1, 1, 1, true)
+    GameTooltip:AddLine("Échap ou case vide : quantité conseillée.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  w.qty:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  w.price = line("GameFontHighlight", 232, "LEFT", "TOPLEFT", 124, -57)
   local sep = B.panel(w, 1, 1, 1, 0.12)
   sep:SetPoint("TOPLEFT", 12, -84)
   sep:SetSize(346, 1)
@@ -634,7 +678,10 @@ function B.renderAlert()
   w.icon.set(a.id)
   w.title:SetText(GREEN .. (a.signal and a.signal.week and "Bloodberg · snipe semaine|r" or "Bloodberg · snipe jour|r"))
   w.name:SetText(BZ.coloredName(a.id))
-  w.price:SetText(format("%d x %s  %s=|r  %s%s|r", a.q, money(total / a.q), GREY, AMBER, money(total)))
+  if w.shown ~= a.id then w.shown = a.id; w.qty:ClearFocus() end -- autre alerte : on ne garde pas la saisie en cours
+  if not w.qty:HasFocus() and w.qty:GetText() ~= tostring(a.q) then w.qty:SetText(tostring(a.q)) end
+  w.qty:SetEnabled(not b and a.commodity or false)
+  w.price:SetText(format("x %s  %s=|r  %s%s|r", money(total / a.q), GREY, AMBER, money(total)))
   local gain = a.target * BZ.AH_CUT * a.q - total
   w.target:SetText(GREY .. "Revente visée :|r " .. money(a.target))
   w.gain:SetText(BZ.FL.signed(floor(gain)) .. " " .. BZ.FL.pct(gain, total))
@@ -645,7 +692,7 @@ function B.renderAlert()
     nb:SetShown(n > 1)
     nb:SetEnabled(not b)
   end
-  local label, on = "Acheter", true
+  local label, on = format(a.short and "Acheter %d (tout le dispo)" or "Acheter %d", a.q), true
   if b then
     on = b.state == "ask"
     label = on and (b.slow and "Confirmer l'achat" or "Prix monté, confirmer ?") or "Achat en cours..."
@@ -870,7 +917,7 @@ function B.renderList()
   f.hPrice:SetText(B.view == "sell" and "Prix conseillé" or "Moins cher")
   f.hRight:SetText(B.view == "sell" and "Conseil" or "État")
   f.empty:SetShown(#B.list == 0)
-  f.empty:SetText(B.view == "sell" and "Rien à vendre dans tes sacs.\n(armes et armures : utilise l'onglet habituel)"
+  f.empty:SetText(B.view == "sell" and "Aucun objet suivi dans tes sacs.\nIci : seulement tes achats suivis dans « Revente »."
                   or "Aucun objet assez régulier en ce moment.")
   f.bSell:SetEnabled(B.view ~= "sell")
   f.bSignals:SetEnabled(B.view ~= "signals")
@@ -992,6 +1039,7 @@ end
 
 function B.setView(v)
   B.view, B.offset = v, 0
+  B.scanBags()
   B.say("")
   B.select(nil)
 end
