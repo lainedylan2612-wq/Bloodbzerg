@@ -14,7 +14,7 @@ from pathlib import Path
 from bz.api import ROOT
 from bz.db import connect
 from bz.profile import export_profiles
-from bz.market import analyse, export_market, night_trades, shortages
+from bz.market import analyse, export_market, night_trades, shortages, week_trades
 
 BUCKETS = 100  # les historiques d'objets sont regroupés en 100 fichiers (id % 100)
 SITE_HISTORY_DAYS = 90
@@ -77,6 +77,7 @@ def export(out: Path, db=None):
         board["ana"] = analyse(con, ah, board["ts"], {r["id"]: r["min"] for r in board["rows"]})
         board["market"] = export_market(con, ah)
         board["night"] = night_trades(con, ah, board["ts"])
+        board["week"] = week_trades(con, ah, board["ts"])
         board["short"] = shortages(con, ah, board["ts"], board["liq"])
         lua_houses.append((h, board, addon_history(con, ah, board["ts"])))
 
@@ -294,11 +295,16 @@ def write_lua(path: Path, houses, names=None):
         lines.append("    }, prof = {")  # meilleur moment pour vendre (voir bz/profile.py)
         for iid, p in sorted(board.get("prof", {}).items()):
             lines.append(f'      [{iid}]="{p}",')
-        # nuit-soir (voir bz/market.py night_trades) : cycles gagnants sur 7, gain net médian en pour mille,
+        # onglet Trading (voir bz/market.py night_trades) : cycles gagnants sur 7, gain net médian en pour mille,
         # prix d'achat max, prix de revente visé, ventes par soir, nature (1 consommable, 2 composant, 3 autre)
         lines.append("    }, night = {")
         for iid, (wins, gain, top, target, sales, kind) in sorted(board.get("night", {}).items()):
             lines.append(f"      [{iid}]={{{wins},{round(gain * 1000)},{int(top)},{round(target)},{round(sales)},{kind}}},")
+        # onglet Trading, groupe « En test » (week_trades) : gain net médian puis du moins bon cycle (pour mille),
+        # prix d'achat max, revente visée, ventes par jour
+        lines.append("    }, week = {")
+        for iid, (gain, worst, top, target, sales) in sorted(board.get("week", {}).items()):
+            lines.append(f"      [{iid}]={{{round(gain * 1000)},{round(worst * 1000)},{int(top)},{round(target)},{round(sales)}}},")
         lines.append("    } },")
     lines += ["  },", "}", ""]
     path.write_text("\n".join(lines), encoding="utf-8")

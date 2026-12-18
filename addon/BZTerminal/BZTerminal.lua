@@ -121,7 +121,7 @@ local function dealInfo(e)
   if e[6] and e[6] > 0 and e[1] <= e[6] * DEAL_RATIO then return 1, e[6] end
 end
 
--- nuit-soir : objets souvent moins chers la nuit (21h-5h) qu'en fin d'après-midi (15h-21h), heure de Paris.
+-- onglet Trading : objets souvent moins chers la nuit (21h-5h) qu'en fin d'après-midi (15h-21h), heure de Paris.
 -- Calculé par l'export (bz/market.py night_trades) :
 -- house.night[id] = { cycles gagnants sur 7, gain net médian (‰), prix d'achat max, prix de revente visé, ventes par soir,
 --                    nature : 1 consommable, 2 composant de consommable, 3 autre }
@@ -146,11 +146,28 @@ function NS.text(n)
     .. "ne garde pas.", n[1], n[2] / 10, money(n[3]), money(n[4]), NS.qty(n), NS.qty(n) > 1 and "s" or "")
 end
 
+-- groupe « En test » : achat le week-end, revente mercredi-jeudi (bz/market.py week_trades) :
+-- house.week[id] = { gain net médian (‰), gain du moins bon des 3 cycles (‰), prix d'achat max, revente visée, ventes par jour }
+function NS.week(id) return house and house.week and house.week[id] end
+
+function NS.weekTooltip(tooltip, id)
+  local n = NS.week(id)
+  if not n then return end
+  local q = math.max(1, floor(n[5] * 0.05))
+  tooltip:AddLine(" ")
+  tooltip:AddDoubleLine(NS.COL .. "En test : week-end > mercredi|r", "3 semaines de recul", 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Acheter (samedi-dimanche) au plus à", GREEN .. money(n[3]) .. "|r", 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Revendre (mercredi-jeudi) vers", money(n[4]), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Gain net : moins bonne semaine / médiane", format("%+.0f %% / %+.0f %%", n[2] / 10, n[1] / 10), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Quantité max conseillée", format("%d  %s(~%s vendus par jour)|r", q, GREY, NS.short(n[5])), 1, 1, 1, 1, 1, 1)
+  tooltip:AddLine(GREY .. "Prix recalculés à chaque scan. Motif pas encore confirmé : petites quantités.|r", 1, 1, 1, true)
+end
+
 function NS.tooltip(tooltip, id)
   local n = NS.of(id)
   if not n then return end
   tooltip:AddLine(" ")
-  tooltip:AddDoubleLine(NS.COL .. "Nuit-soir|r", format("gagnant %d jours sur 7", n[1]), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine(NS.COL .. "Trading|r", format("gagnant %d jours sur 7", n[1]), 1, 1, 1, 1, 1, 1)
   tooltip:AddDoubleLine("Acheter (21h-5h) au plus à", GREEN .. money(n[3]) .. "|r", 1, 1, 1, 1, 1, 1)
   tooltip:AddDoubleLine("Revendre (15h-21h) vers", money(n[4]), 1, 1, 1, 1, 1, 1)
   tooltip:AddDoubleLine("Gain net médian sur 7 jours", format("%+.0f %%", n[2] / 10), 1, 1, 1, 1, 1, 1)
@@ -292,7 +309,7 @@ local function initSaved()
     saved.favClosed = saved.favClosed or {}   -- catégories de favoris repliées
     saved.dealClosed = saved.dealClosed or {} -- catégories d'affaires repliées
     saved.refClosed = nil                     -- ancien onglet Refuges
-    saved.nightClosed = saved.nightClosed or {} -- catégories « nuit-soir » repliées
+    saved.nightClosed = saved.nightClosed or {} -- catégories de l'onglet Trading repliées
     saved.flip = saved.flip or {}               -- achats suivis pour la revente (voir « achat-revente »)
   end
   return saved
@@ -524,7 +541,7 @@ local function hidePool(ch, pool)
 end
 
 local function createChart(parent, w, h)
-  local ch = { w = w, h = h, lines = {}, fills = {}, vgrid = {}, vlabels = {}, ylabels = {}, axis = {}, bars = {} }
+  local ch = { w = w, h = h, lines = {}, raw = {}, fills = {}, vgrid = {}, vlabels = {}, ylabels = {}, axis = {}, bars = {} }
   -- conteneur pour tout masquer d'un coup (courbe + étiquettes hors du cadre)
   local wrap = CreateFrame("Frame", nil, parent)
   wrap:SetAllPoints(parent)
@@ -578,19 +595,13 @@ local function createChart(parent, w, h)
   ch.dot:SetSize(7, 7)
   ch.dot:SetColorTexture(1, 0.8, 0.4, 1)
 
-  -- bornes de la zone normale au point survolé : prix sur l'axe + petits repères sur la courbe
+  -- bornes de la zone normale au point survolé : petits repères sur la courbe, sans prix sur l'axe
   ch.band = {}
   for i = 1, 2 do
     local tick = c:CreateTexture(nil, "OVERLAY")
     tick:SetColorTexture(0.85, 0.85, 0.85, 0.9)
     tick:SetSize(11, 1)
-    local axisTick = c:CreateTexture(nil, "OVERLAY")
-    axisTick:SetColorTexture(0.85, 0.85, 0.85, 0.9)
-    axisTick:SetSize(4, 1)
-    local label = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    label:SetJustifyH("RIGHT")
-    label:SetTextColor(0.85, 0.85, 0.85)
-    ch.band[i] = { tick = tick, axisTick = axisTick, label = label }
+    ch.band[i] = tick
   end
   ch.price = parent:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   ch.price:SetJustifyH("RIGHT")
@@ -599,7 +610,7 @@ local function createChart(parent, w, h)
   ch.priceTick:SetColorTexture(unpack(C_MIN))
   ch.priceTick:SetSize(6, 2)
   local function hideBand()
-    for _, b in ipairs(ch.band) do b.tick:Hide(); b.axisTick:Hide(); b.label:Hide() end
+    for _, tick in ipairs(ch.band) do tick:Hide() end
     ch.price:Hide(); ch.priceTick:Hide()
     for _, l in ipairs(ch.ylabels) do l:SetAlpha(1) end
   end
@@ -609,51 +620,26 @@ local function createChart(parent, w, h)
     ch.dot:ClearAllPoints()
     ch.dot:SetPoint("CENTER", c, "BOTTOMLEFT", ch.sx(p.t), ch.sy(p.min))
     ch.dot:Show()
-    ch.info:SetText(pointText(p, now, ch.hourly))
+    ch.info:SetText(pointText(p, now))
     hideBand()
     local clamp = function(v) return math.max(0, math.min(h, v)) end
-    -- étiquettes de l'axe : prix de la courbe (orange) + bornes de la zone (blanc)
-    local marks = { { y = clamp(ch.sy(p.min)), text = money(p.min), price = true } }
+    local x, y = ch.sx(p.t), clamp(ch.sy(p.min))
     if p.bu and p.bd then
-      marks[2] = { y = clamp(ch.sy(p.bu)), text = money(p.bu), band = ch.band[1] }
-      marks[3] = { y = clamp(ch.sy(p.bd)), text = money(p.bd), band = ch.band[2] }
-    end
-    -- écarte les étiquettes trop proches (12 px minimum), de haut en bas
-    table.sort(marks, function(m1, m2) return m1.y > m2.y end)
-    for k, m in ipairs(marks) do
-      m.ly = m.y
-      if k > 1 and marks[k - 1].ly - m.ly < 12 then m.ly = marks[k - 1].ly - 12 end
-    end
-    local x = ch.sx(p.t)
-    for _, m in ipairs(marks) do
-      if m.price then
-        ch.priceTick:ClearAllPoints()
-        ch.priceTick:SetPoint("LEFT", c, "BOTTOMLEFT", 0, m.y)
-        ch.priceTick:Show()
-        ch.price:ClearAllPoints()
-        ch.price:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, m.ly)
-        ch.price:SetText(m.text)
-        ch.price:Show()
-      else
-        local b = m.band
-        b.tick:ClearAllPoints()
-        b.tick:SetPoint("CENTER", c, "BOTTOMLEFT", x, m.y)
-        b.axisTick:ClearAllPoints()
-        b.axisTick:SetPoint("LEFT", c, "BOTTOMLEFT", 0, m.y)
-        b.label:ClearAllPoints()
-        b.label:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, m.ly)
-        b.label:SetText(m.text)
-        b.tick:Show(); b.axisTick:Show(); b.label:Show()
+      for i, v in ipairs({ p.bu, p.bd }) do
+        ch.band[i]:ClearAllPoints()
+        ch.band[i]:SetPoint("CENTER", c, "BOTTOMLEFT", x, clamp(ch.sy(v)))
+        ch.band[i]:Show()
       end
     end
-    -- estompe les prix fixes de l'axe qui chevauchent ces étiquettes
-    for i, l in ipairs(ch.ylabels) do
-      local hide = false
-      for _, m in ipairs(marks) do
-        if math.abs(ch.ylabelY[i] - m.ly) < 12 then hide = true end
-      end
-      l:SetAlpha(hide and 0 or 0.6)
-    end
+    -- prix de la courbe sur l'axe ; les prix fixes qui le chevauchent s'effacent
+    ch.priceTick:ClearAllPoints()
+    ch.priceTick:SetPoint("LEFT", c, "BOTTOMLEFT", 0, y)
+    ch.priceTick:Show()
+    ch.price:ClearAllPoints()
+    ch.price:SetPoint("RIGHT", c, "BOTTOMLEFT", -6, y)
+    ch.price:SetText(money(p.min))
+    ch.price:Show()
+    for i, l in ipairs(ch.ylabels) do l:SetAlpha(math.abs(ch.ylabelY[i] - y) < 12 and 0 or 0.6) end
   end
   ch.showPoint = showPoint
 
@@ -811,10 +797,65 @@ function HIST.group(view, w)
   return out
 end
 
+-- courbe lissée : { {x, y}, ... } en pixels, un point tous les 3 pixels.
+-- 1) moyenne pondérée des relevés voisins (gaussienne de SMOOTH_PX pixels) : efface le zigzag d'heure en heure ;
+-- 2) interpolation cubique monotone entre ces points : arrondie, sans jamais dépasser les valeurs voisines.
+-- Le dernier point reste sur le vrai prix (le prix actuel).
+HIST.SMOOTH_PX = 5
+function HIST.smooth(view, sx, sy)
+  local x, y, raw, n = {}, {}, {}, 0
+  for _, p in ipairs(view) do
+    local px = sx(p.t)
+    if n == 0 or px > x[n] then n = n + 1 end -- deux relevés au même endroit : le dernier compte
+    x[n], raw[n] = px, sy(p.min)
+  end
+  local reach = 3 * HIST.SMOOTH_PX
+  for i = 1, n do
+    local sum, wsum = raw[i], 1
+    for dir = -1, 1, 2 do
+      local j = i + dir
+      while x[j] and math.abs(x[j] - x[i]) <= reach do
+        local w = math.exp(-0.5 * ((x[j] - x[i]) / HIST.SMOOTH_PX) ^ 2)
+        sum, wsum, j = sum + w * raw[j], wsum + w, j + dir
+      end
+    end
+    y[i] = sum / wsum
+  end
+  y[n] = raw[n]
+  if n < 2 then return {} end
+  local d, m = {}, {} -- pentes des segments, puis tangentes (Fritsch-Carlson)
+  for i = 1, n - 1 do d[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]) end
+  m[1], m[n] = d[1], d[n - 1]
+  for i = 2, n - 1 do m[i] = d[i - 1] * d[i] > 0 and 2 * d[i - 1] * d[i] / (d[i - 1] + d[i]) or 0 end
+  local out = { { x[1], y[1] } }
+  for i = 1, n - 1 do
+    local h = x[i + 1] - x[i]
+    local steps = math.max(1, math.ceil(h / 3))
+    for k = 1, steps do
+      local u = k / steps
+      local u2, u3 = u * u, u * u * u
+      out[#out + 1] = { x[i] + u * h, (2 * u3 - 3 * u2 + 1) * y[i] + (u3 - 2 * u2 + u) * h * m[i]
+                                      + (3 * u2 - 2 * u3) * y[i + 1] + (u3 - u2) * h * m[i + 1] }
+    end
+  end
+  return out
+end
+
+-- trace une suite de points {x, y} (pixels) avec les traits de la réserve `pool`
+function HIST.drawLine(ch, pool, path, thickness, alpha)
+  for i = 2, #path do
+    local l = pooled(ch, pool, i - 1, function() return ch.frame:CreateLine(nil, "ARTWORK") end)
+    l:SetThickness(thickness)
+    l:SetColorTexture(C_MIN[1], C_MIN[2], C_MIN[3], alpha)
+    l:SetStartPoint("BOTTOMLEFT", ch.frame, path[i - 1][1], path[i - 1][2])
+    l:SetEndPoint("BOTTOMLEFT", ch.frame, path[i][1], path[i][2])
+  end
+end
+
 -- dessine les `days` derniers jours ; renvoie la variation du prix min sur la période
 local function renderChart(ch, pts, days, sigma)
   -- days = 0 : tout l'historique
-  hidePool(ch, "lines"); hidePool(ch, "fills"); hidePool(ch, "vgrid"); hidePool(ch, "vlabels"); hidePool(ch, "bars")
+  hidePool(ch, "lines"); hidePool(ch, "raw"); hidePool(ch, "fills"); hidePool(ch, "vgrid"); hidePool(ch, "vlabels"); hidePool(ch, "bars")
   ch.stockMax:Hide()
   ch.cursor:Hide()
   ch.dot:Hide()
@@ -905,23 +946,20 @@ local function renderChart(ch, pts, days, sigma)
     end
   end
 
-  -- prix min
-  for i = 2, #view do
-    local l = pooled(ch, "lines", i - 1, function()
-      if ch.frame.CreateLine then
-        local ln = ch.frame:CreateLine(nil, "ARTWORK")
-        ln:SetThickness(2)
-        return ln
-      end
-      local tex = ch.frame:CreateTexture(nil, "ARTWORK") -- client sans lignes : des points
-      tex:SetSize(3, 3)
-      return tex
-    end)
-    l:SetColorTexture(unpack(C_MIN))
-    if ch.frame.CreateLine then
-      l:SetStartPoint("BOTTOMLEFT", ch.frame, ch.sx(view[i - 1].t), ch.sy(view[i - 1].min))
-      l:SetEndPoint("BOTTOMLEFT", ch.frame, ch.sx(view[i].t), ch.sy(view[i].min))
-    else
+  -- prix min : relevés réels en trait fin et pâle (les creux restent visibles), courbe lissée par-dessus
+  if ch.frame.CreateLine then
+    local path = {}
+    for i, p in ipairs(view) do path[i] = { ch.sx(p.t), ch.sy(p.min) } end
+    HIST.drawLine(ch, "raw", path, 1, 0.35)
+    HIST.drawLine(ch, "lines", HIST.smooth(view, ch.sx, ch.sy), 2, 1)
+  else -- client sans lignes : des points
+    for i = 2, #view do
+      local l = pooled(ch, "lines", i - 1, function()
+        local tex = ch.frame:CreateTexture(nil, "ARTWORK")
+        tex:SetSize(3, 3)
+        return tex
+      end)
+      l:SetColorTexture(unpack(C_MIN))
       l:ClearAllPoints()
       l:SetPoint("CENTER", ch.frame, "BOTTOMLEFT", ch.sx(view[i].t), ch.sy(view[i].min))
     end
@@ -1252,6 +1290,18 @@ local function listItems()
         if not shut then for _, r in ipairs(g) do out[#out + 1] = r end end
       end
     end
+    -- en bas : motif hebdomadaire encore à l'essai, triés par le gain de la moins bonne semaine
+    local week = {}
+    for id, n in pairs(house.week or {}) do
+      week[#week + 1] = { id = id, week = true, worst = n[2],
+                          right = format("<= %s %s%+.0f%%|r", money(n[3]), GREY, n[2] / 10) }
+    end
+    if #week > 0 then
+      table.sort(week, function(a, b) if a.worst ~= b.worst then return a.worst > b.worst end return a.id < b.id end)
+      out[#out + 1] = { header = "weekClosed", text = format("%s%s En test : week-end > mercredi|r %s(%d)|r", NS.COL,
+                                                             closed.weekClosed and "+" or "-", GREY, #week) }
+      if not closed.weekClosed then for _, r in ipairs(week) do out[#out + 1] = r end end
+    end
     main.count:SetText(not house.night and GREY .. "Données pas encore disponibles : attends la prochaine mise à jour.|r"
       or #list == 0 and GREY .. "Aucun objet assez régulier en ce moment.|r"
       or format("%d objet%s · achat 21h-5h, revente 15h-21h", #list, #list > 1 and "s" or ""))
@@ -1325,6 +1375,7 @@ local function updateRows()
     local it = list[main.offset + i]
     row.header = it and it.header or false
     row.action = it and it.action or false
+    row.week = it and it.week or false
     if it and (it.header or it.action) then -- titre de catégorie (favoris) ou ligne-bouton (archive)
       row.id = nil
       row.icon:SetTexture(nil)
@@ -1462,8 +1513,8 @@ function selectItem(id, keepRecent)
   end
   local ns = NS.of(id)
   if ns then
-    chips[#chips + 1] = format("%sNuit-soir %d/7|r", NS.COL, ns[1])
-    tips[#tips + 1] = { NS.COL .. "Nuit-soir|r", NS.text(ns) }
+    chips[#chips + 1] = format("%sTrading %d/7|r", NS.COL, ns[1])
+    tips[#tips + 1] = { NS.COL .. "Trading|r", NS.text(ns) }
   end
   if e and e[14] then
     chips[#chips + 1] = format("%sStock x%.1f / 24 h|r", RED, e[14] / 100)
@@ -1786,7 +1837,7 @@ local function createMain()
     search = button(f, "Recherche", 62, 20, function() setTab("search"); sb:SetFocus() end),
     fav = button(f, STAR .. " Favoris", 60, 20, function() setTab("fav") end),
     deals = button(f, "Affaires", 56, 20, function() setTab("deals") end),
-    night = button(f, "Nuit-soir", 56, 20, function() setTab("night") end),
+    night = button(f, "Trading", 56, 20, function() setTab("night") end),
     flip = button(f, "Revente", 56, 20, function() setTab("flip") end),
   }
   for _, b in pairs(f.tabs) do
@@ -1818,6 +1869,8 @@ local function createMain()
       .. "4 jours sur les 7 derniers, commission de 5 % comprise. Consommables d'abord, puis les composants de leurs recettes.", 1, 1, 1, true)
     GameTooltip:AddLine("Le prix affiché est le maximum à payer. Répartis ton or sur plusieurs objets sans lien entre eux : "
       .. "un flacon et ses plantes baissent souvent ensemble.", 1, 1, 1, true)
+    GameTooltip:AddLine(NS.COL .. "En test|r (en bas) : acheter le week-end, revendre mercredi-jeudi. Le % est celui de la "
+      .. "moins bonne des 3 dernières semaines.", 1, 1, 1, true)
     GameTooltip:AddLine(GREY .. "Test du 12 au 18/12 : 3 achats sur 4 gagnants, mais 1 sur 5 a perdu plus de 5 %. Peu de recul : à confirmer.|r", 1, 1, 1, true)
     GameTooltip:Show()
   end)
@@ -1870,7 +1923,10 @@ local function createMain()
       if f.tab == "flip" and FL.of(self.id) then
         FL.tooltip(GameTooltip, self.id)
         GameTooltip:Show()
-      elseif f.tab == "night" and NS.of(self.id) then -- onglet Nuit-soir : le plan d'achat et de revente
+      elseif self.week and f.tab == "night" then -- groupe « En test »
+        NS.weekTooltip(GameTooltip, self.id)
+        GameTooltip:Show()
+      elseif f.tab == "night" and NS.of(self.id) then -- onglet Trading : le plan d'achat et de revente
         NS.tooltip(GameTooltip, self.id)
         GameTooltip:Show()
       end
@@ -3155,7 +3211,7 @@ end
 -- /bz                 ouvre / ferme la fenêtre
 -- /bz <texte>         recherche
 -- /bz <lien d'objet>  fiche de l'objet
--- /bz affaires | nuit | favoris | statut | farm
+-- /bz affaires | trading | favoris | statut | farm
 SLASH_BZTERMINAL1 = "/bz"
 SlashCmdList.BZTERMINAL = function(msg)
   msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -3175,7 +3231,7 @@ SlashCmdList.BZTERMINAL = function(msg)
     BZT_Toggle()
   elseif cmd:find("^aff") or cmd == "deals" then
     openMain({ tab = "deals" })
-  elseif cmd:find("^nuit") then
+  elseif cmd == "trading" or cmd:find("^nuit") then
     openMain({ tab = "night" })
   elseif cmd:find("^fav") then
     openMain({ tab = "fav" })

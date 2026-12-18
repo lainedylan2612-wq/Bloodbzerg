@@ -98,7 +98,7 @@ def export_market(con, ah):
             "series": [(r[0], pct(r[1])) for r in rows[-60:]]}
 
 
-# ------------------------------------------------------------------ nuit-soir (acheter la nuit, revendre le soir)
+# ------------------------------------------------------------------ onglet Trading (acheter la nuit, revendre le soir)
 # Un cycle = la nuit (21 h la veille -> 5 h, heure de Paris) puis la fin d'après-midi (15 h -> 21 h) du même jour.
 # Gain du cycle = prix min médian du soir x 0,95 (commission) / prix min médian de la nuit - 1.
 # Retenu : gain positif dans au moins 4 des 7 derniers cycles (5 hors consommables et composants), gain médian >= 3 %, >= 50 po échangées / jour, >= 10 pa.
@@ -203,6 +203,61 @@ def night_trades(con, ah, now):
         out[iid] = (wins, gain, target * AH_CUT / (1 + NIGHT_MARGIN), target, evening[iid] / NIGHT_CYCLES,
                     kinds[iid])
     return out
+
+
+# ------------------------------------------------------------------ onglet Trading, groupe « En test »
+# Consommables et composants achetés le week-end (samedi-dimanche), revendus le mercredi-jeudi (reset raid EU : mercredi).
+# Mesure du 18/12/2026 : 3 semaines seulement, chacune avec une autre explication possible (inflation, ouverture des
+# raids, rebond après hotfix). Aucun test à l'aveugle possible pour l'instant : À REVÉRIFIER, d'où « En test ».
+WEEK_CYCLES = 3
+WEEK_MIN_GAIN = 0.03             # gain net de CHACUN des 3 derniers cycles
+WEEK_MAX = 20                    # les plus gros marchés seulement
+
+
+def week_trades(con, ah, now):
+    """{id: (gain net médian, gain net du moins bon cycle, prix d'achat max, revente visée, ventes par jour)}.
+    Prix max = niveau des dernières 24 h ; revente visée = ce niveau x la hausse du moins bon des 3 cycles."""
+    day, cycles = datetime.fromtimestamp(now, TZ).date(), []
+    sat = day - timedelta(days=(day.weekday() - 5) % 7)
+    while len(cycles) < WEEK_CYCLES:
+        if _ts(sat + timedelta(days=6)) <= now:  # jeudi terminé
+            cycles.append(sat)
+        sat -= timedelta(days=7)
+    kinds = {i for i, k in night_items(con).items() if k in (1, 2)}
+    slot = {}
+    for k, s in enumerate(cycles):
+        for d, side in ((0, 0), (1, 0), (4, 1), (5, 1)):
+            slot[s + timedelta(days=d)] = (k, side, d)
+    prices = defaultdict(lambda: defaultdict(list))  # objet -> (cycle, achat/vente, jour) -> prix min
+    recent, sold = defaultdict(list), defaultdict(int)
+    for d, key in slot.items():
+        a, b = _ts(d), _ts(d + timedelta(days=1))
+        for iid, mn in con.execute("""SELECT item_id, min_unit FROM item_stats
+                                      WHERE ah_key=? AND ts>=? AND ts<? AND min_unit>0""", (ah, a, b)):
+            if iid in kinds:
+                prices[iid][key].append(mn)
+    for iid, ts, mn, s in con.execute("""SELECT item_id, ts, min_unit, sold_qty_est FROM item_stats
+                                         WHERE ah_key=? AND ts>? AND ts<=? AND min_unit>0""", (ah, now - 7 * 86400, now)):
+        if iid in kinds:
+            sold[iid] += s or 0
+            if ts > now - 86400:
+                recent[iid].append(mn)
+    out = {}
+    for iid, p in prices.items():
+        if not recent[iid]:
+            continue
+        ratios = []
+        for k in range(WEEK_CYCLES):
+            buy, sell = ([statistics.median(v) for (c, sd, _), v in p.items() if c == k and sd == side] for side in (0, 1))
+            if buy and sell:
+                ratios.append(statistics.median(sell) / statistics.median(buy))
+        ref, per_day = statistics.median(recent[iid]), sold[iid] / 7
+        if (len(ratios) < WEEK_CYCLES or min(ratios) * AH_CUT - 1 < WEEK_MIN_GAIN
+                or ref < NIGHT_MIN_PRICE or per_day * ref < NIGHT_MIN_GOLD):
+            continue
+        out[iid] = (statistics.median(ratios) * AH_CUT - 1, min(ratios) * AH_CUT - 1, ref, ref * min(ratios), per_day)
+    top = sorted(out, key=lambda i: -out[i][2] * out[i][4])[:WEEK_MAX]
+    return {i: out[i] for i in top}
 
 
 # ------------------------------------------------------------------ pénurie (choc d'offre)

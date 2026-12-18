@@ -2,7 +2,7 @@
 
   python recipes.py     # à relancer après un patch qui ajoute des recettes (environ 1 min)
 
-Sert à l'onglet Nuit-soir : consommables et composants de leurs recettes (bz/market.py night_items).
+Sert à l'onglet Trading : consommables et composants de leurs recettes (bz/market.py night_items).
 Les quantités ne sont pas gardées : l'API est parfois en retard sur les correctifs de Blizzard.
 """
 import json
