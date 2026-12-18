@@ -44,6 +44,7 @@ Démo hors ligne : `python demo_seed.py` puis `python server.py --db data/demo.d
 | `collect.py` | Collecte les snapshots et les fiches objets |
 | `server.py` | API JSON + interface |
 | `static/index.html` | Interface (tableau, graphiques, carnet d'ordres) |
+| `recipes.py` | Recettes du jeu -> `bz/recipes.json` (onglet Nuit-soir) ; à relancer après un patch qui en ajoute |
 | `demo_seed.py` | Données synthétiques pour tester |
 
 ## Limites

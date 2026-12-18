@@ -14,7 +14,7 @@ from pathlib import Path
 from bz.api import ROOT
 from bz.db import connect
 from bz.profile import export_profiles
-from bz.market import analyse, export_market, refuges, shortages
+from bz.market import analyse, export_market, night_trades, shortages
 
 BUCKETS = 100  # les historiques d'objets sont regroupés en 100 fichiers (id % 100)
 SITE_HISTORY_DAYS = 90
@@ -76,8 +76,7 @@ def export(out: Path, db=None):
         board["prof"] = export_profiles(con, ah, {r["id"] for r in board["rows"]})
         board["ana"] = analyse(con, ah, board["ts"], {r["id"]: r["min"] for r in board["rows"]})
         board["market"] = export_market(con, ah)
-        board["refuge"], board["refm"] = refuges(con, ah, board["ts"], {r["id"]: r["min"] for r in board["rows"]},
-                                                 board["liq"], board["ana"])
+        board["night"] = night_trades(con, ah, board["ts"])
         board["short"] = shortages(con, ah, board["ts"], board["liq"])
         lua_houses.append((h, board, addon_history(con, ah, board["ts"])))
 
@@ -250,7 +249,7 @@ QUALITY = {"POOR": 0, "COMMON": 1, "UNCOMMON": 2, "RARE": 3, "EPIC": 4, "LEGENDA
 def write_lua(path: Path, houses, names=None):
     """Données compactes pour l'addon : par objet {min, médiane, moy. médiane 7j, ventes 24h, min il y a 24h, min habituel 7j,
     liquidité 0-3, ventes/jour x10, % tranches 6 h avec vente, stock moyen,
-    volatilité x1000, référence 48 h, affaire (1 décrochage / 2 baisse), stock vs 24 h x100 si >= x2, volatilité de la bande x1000, refuge : hausse sur 14 j en pour mille, pénurie : stock puis annonces en % de leur moyenne 7 j},
+    volatilité x1000, référence 48 h, affaire (1 décrochage / 2 baisse), stock vs 24 h x100 si >= x2, volatilité de la bande x1000, (16 : libre), pénurie : stock puis annonces en % de leur moyenne 7 j},
     l'indice du marché (market) et les noms {nom, qualité} pour la recherche.
     L'historique des prix (courbe) est à part : History.lua (voir write_history_lua)."""
     lines = ["-- Généré automatiquement par BZ Terminal, ne pas modifier.", "BZT_DATA = {",
@@ -269,8 +268,7 @@ def write_lua(path: Path, houses, names=None):
                       f"hi = {mk['hi']:.1f}, up = {mk['up']:.0f}"
                       + (f", infl14 = {mk['infl14']:.1f}" if mk["infl14"] is not None else "") + " }, ")
         lines.append(f"    [{lua_str(h['key'])}] = {{ name = {lua_str(name)}, faction = {lua_str(faction)}, "
-                     f"ts = {board['ts']}, {market}"
-                     + (f"refm = {board['refm'] * 100:.1f}, " if board.get("refm") is not None else "") + "items = {")
+                     f"ts = {board['ts']}, {market}items = {{")
         min7, liq = board.get("min7", {}), board.get("liq", {})
         for r in board["rows"]:
             vals = [r["min"], r["med"], round(r["med7"]) if r["med7"] else None, r["sold24"], r["min_prev"],
@@ -286,10 +284,6 @@ def write_lua(path: Path, houses, names=None):
                 vals += [round(sigma * 1000), round(ref48) if ref48 else None, kind or None,
                          round(ratio * 100) if ratio and ratio >= 2 else None,
                          round(bsig * 1000) if bsig else None]
-            # refuge (voir bz/market.py refuges) : hausse sur 14 j en pour mille, absent sinon
-            ch = board.get("refuge", {}).get(r["id"])
-            if ch is not None:
-                vals += [None] * (15 - len(vals)) + [round(ch * 1000)]
             # pénurie (voir bz/market.py shortages) : stock et annonces en % de la moyenne 7 j
             sh = board.get("short", {}).get(r["id"])
             if sh:
@@ -300,6 +294,11 @@ def write_lua(path: Path, houses, names=None):
         lines.append("    }, prof = {")  # meilleur moment pour vendre (voir bz/profile.py)
         for iid, p in sorted(board.get("prof", {}).items()):
             lines.append(f'      [{iid}]="{p}",')
+        # nuit-soir (voir bz/market.py night_trades) : cycles gagnants sur 7, gain net médian en pour mille,
+        # prix d'achat max, prix de revente visé, ventes par soir, nature (1 consommable, 2 composant, 3 autre)
+        lines.append("    }, night = {")
+        for iid, (wins, gain, top, target, sales, kind) in sorted(board.get("night", {}).items()):
+            lines.append(f"      [{iid}]={{{wins},{round(gain * 1000)},{int(top)},{round(target)},{round(sales)},{kind}}},")
         lines.append("    } },")
     lines += ["  },", "}", ""]
     path.write_text("\n".join(lines), encoding="utf-8")

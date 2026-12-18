@@ -10,11 +10,13 @@ Inflation (stable par construction) :
   - valeur enregistrée une fois par jour et jamais recalculée : la série ne « bouge » pas après coup ;
   - fourchette de confiance à 90 % (rééchantillonnage du panier) : on sait à quel point s'y fier.
 """
+import json
 import math
 import random
 import statistics
 from collections import defaultdict
 from datetime import date, timedelta
+from pathlib import Path
 
 from .profile import START, TZ, _ts, datetime
 
@@ -96,55 +98,111 @@ def export_market(con, ah):
             "series": [(r[0], pct(r[1])) for r in rows[-60:]]}
 
 
-# ------------------------------------------------------------------ refuges contre l'inflation
-# Un refuge doit avoir SUIVI le marché, deux semaines d'affilée (chaque semaine compte séparément) :
-# sa hausse sur la semaine >= 60 % de celle du marché (en baisse : pas plus de 40 % pire que lui),
-# et pas plus du double + 5 points (un objet qui s'envole n'est pas un refuge : il peut retomber aussi vite).
-# Niveau d'une semaine = médiane des prix min relevés sur 24 h ; marché = médiane des 300 objets les plus
-# échangés (même mesure). Filtres : vrai marché (>= 50 po échangées / jour), >= 10 pa pièce (sinon le prix
-# avance par paliers de 1 pc), ni gris ni recette / quête / divers, volatilité <= 15 %.
-REFUGE_FOLLOW = 0.6
-REFUGE_MIN_GOLD = 50 * 10000     # or échangé par jour (cuivre)
-REFUGE_MIN_PRICE = 1000          # 10 pa
-REFUGE_MAX_VOL = 0.15
-REFUGE_OVER = 0.05                # marge au-dessus du double de la hausse du marché
-REFUGE_SKIP_CLASSES = (9, 12, 15)  # recette, quête, divers (classes de l'API Blizzard)
-REFUGE_MIN_OBS = 3               # relevés minimum dans chaque fenêtre de 24 h (3 scans/jour au début de la base)
+# ------------------------------------------------------------------ nuit-soir (acheter la nuit, revendre le soir)
+# Un cycle = la nuit (21 h la veille -> 5 h, heure de Paris) puis la fin d'après-midi (15 h -> 21 h) du même jour.
+# Gain du cycle = prix min médian du soir x 0,95 (commission) / prix min médian de la nuit - 1.
+# Retenu : gain positif dans au moins 4 des 7 derniers cycles (5 hors consommables et composants), gain médian >= 3 %, >= 50 po échangées / jour, >= 10 pa.
+# Prix de revente visé : médiane des 3 derniers soirs, sans dépasser le dernier soir (sinon, après un krach, il reste
+# trop haut). Prix d'achat max : laisse 10 % net à ce prix de revente.
+# Test du 18/12/2026, à l'aveugle (objets choisis avec les 7 jours d'avant, mesurés le lendemain, du 12 au 18/12) :
+# 191 achats, 76 % gagnants, médiane +13 % net, perte de plus de 5 % dans 19 % des cas (pire : -43 %).
+# Consommables : 70 % gagnants (84) ; leurs composants : 71 % (56) ; autres : 90 % (51, surtout des caisses de livraison).
+# Même prix max sans choisir les objets : environ 56 %. Légèrement optimiste (réglages choisis sur ces mêmes jours),
+# une seule période de marché : À REVÉRIFIER avec plus de recul.
+NIGHT_CYCLES = 7
+NIGHT_MIN_WINS = {1: 4, 2: 4, 3: 5}   # par nature (voir night_items) : plus exigeant hors consommables
+NIGHT_MIN_GAIN = 0.03
+NIGHT_MARGIN = 0.10
+NIGHT_MIN_GOLD = 50 * 10000      # or échangé par jour (cuivre), sur 3 jours
+NIGHT_MIN_PRICE = 1000           # 10 pa
+NIGHT_MIN_SALES = 10             # ventes par soir (15 h -> 21 h)
+NIGHT_BUY = (-3, 5)              # heures par rapport à minuit (Paris)
+NIGHT_SELL = (15, 21)
+NIGHT_MIN_OBS = (3, 2)           # relevés minimum : nuit, soir
+# recette, quête, divers ; armes et armures (des variantes de valeur très différente partagent le même id)
+NIGHT_SKIP_CLASSES = (2, 4, 9, 12, 15)
+
+# consommables que le jeu range dans l'artisanat : runes, huiles et pierres d'arme
+NIGHT_ALSO = {20520, 12662, 3824, 3829, 20744, 20745, 20746, 20747, 20748, 20749, 20750,
+              2862, 2863, 2871, 7964, 12404, 18262, 3239, 3240, 3241, 7965, 12643}
+NIGHT_NOT = "Waylaid Crate"      # caisses de livraison : « consommable » pour le jeu, rangées ici dans « autre »
 
 
-def refuges(con, ah, now, current, liq, ana):
-    """({id: hausse sur 14 j}, hausse du marché sur 14 j) ; ({}, None) si pas assez de recul.
-    current = {id: prix min actuel} ; liq = liquidity() ; ana = analyse()."""
-    windows = ((now - 14 * 86400, now - 13 * 86400), (now - 7.5 * 86400, now - 6.5 * 86400), (now - 86400, now + 1))
-    obs = [defaultdict(list) for _ in windows]
-    for iid, ts, mn in con.execute("""SELECT item_id, ts, min_unit FROM item_stats
-                                      WHERE ah_key=? AND ts>=? AND min_unit>0""", (ah, windows[0][0])):
-        for k, (a, b) in enumerate(windows):
-            if a <= ts < b:
-                obs[k][iid].append(mn)
-    lvl = {i: [statistics.median(o[i]) for o in obs] for i in obs[0]
-           if all(len(o.get(i, ())) >= REFUGE_MIN_OBS for o in obs)}
-    sold = {i: (v[1] if v else 0) for i, v in liq.items()}
-    basket = sorted(lvl, key=lambda i: -sold.get(i, 0))[:BASKET]
-    if len(basket) < MIN_BASKET:
-        return {}, None
-    mk = [statistics.median(lvl[i][k + 1] / lvl[i][k] - 1 for i in basket) for k in (0, 1)]
-    skip = {r[0] for r in con.execute("SELECT id FROM items WHERE quality='POOR' OR class_id IN (%s)"
-                                      % ",".join("?" * len(REFUGE_SKIP_CLASSES)), REFUGE_SKIP_CLASSES)}
+def night_items(con):
+    """{id: nature} : 1 = consommable, 2 = composant d'une recette de consommable (ou composant de ce composant),
+    3 = autre. Les recettes viennent de bz/recipes.json (voir recipes.py)."""
+    recipes = {int(k): v for k, v in
+               json.loads((Path(__file__).parent / "recipes.json").read_text(encoding="utf-8")).items()}
+    rows = con.execute("SELECT id, name, class_id, quality FROM items WHERE class_id IS NOT NULL").fetchall()
+    cons = {r[0] for r in rows if (r[2] == 0 or r[0] in NIGHT_ALSO) and not (r[1] or "").startswith(NIGHT_NOT)}
+    mats = {m for i in cons for m in recipes.get(i, ())}
+    mats |= {m for i in mats for m in recipes.get(i, ())}
+    return {r[0]: 1 if r[0] in cons else 2 if r[0] in mats else 3 for r in rows
+            if r[3] != "POOR" and r[2] not in NIGHT_SKIP_CLASSES}
+
+
+def night_trades(con, ah, now):
+    """{id: (cycles gagnants sur 7, gain net médian, prix d'achat max, prix de revente visé, ventes par soir, nature)}.
+    N'utilise que les relevés jusqu'à `now` (on peut donc rejouer le passé)."""
+    # cycles terminés où l'HV a été relevée assez souvent (une panne de collecte ne vide pas la liste)
+    scans = [r[0] for r in con.execute("SELECT ts FROM snapshots WHERE ah_key=? AND ts>? AND ts<=?",
+                                       (ah, now - 12 * 86400, now))]
+    today, days = datetime.fromtimestamp(now, TZ).date(), []
+    for back in range(11):
+        d0 = _ts(today - timedelta(days=back))
+        if d0 + NIGHT_SELL[1] * 3600 > now:
+            continue  # soirée pas terminée
+        n = [sum(d0 + a * 3600 <= t < d0 + b * 3600 for t in scans) for a, b in (NIGHT_BUY, NIGHT_SELL)]
+        if n[0] >= NIGHT_MIN_OBS[0] and n[1] >= NIGHT_MIN_OBS[1]:
+            days.append(d0)
+        if len(days) == NIGHT_CYCLES:
+            break
+    if len(days) < NIGHT_CYCLES:
+        return {}
+    kinds = night_items(con)
+    buy, sell = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list))
+    evening, sold3, price3, tonight = defaultdict(int), defaultdict(int), defaultdict(list), defaultdict(list)
+    tonight0 = _ts(today) + NIGHT_SELL[0] * 3600
+    if _ts(today) == days[0]:  # soirée du jour terminée : déjà dans les cycles
+        tonight0 = now + 1
+    for iid, ts, mn, sold in con.execute(
+            """SELECT item_id, ts, min_unit, sold_qty_est FROM item_stats
+               WHERE ah_key=? AND ts>=? AND ts<=? AND min_unit>0""",
+            (ah, min(days[-1] + NIGHT_BUY[0] * 3600, now - 3 * 86400), now)):
+        if iid not in kinds:
+            continue
+        for k, d0 in enumerate(days):
+            h = (ts - d0) / 3600
+            if NIGHT_BUY[0] <= h < NIGHT_BUY[1]:
+                buy[iid][k].append(mn)
+            elif NIGHT_SELL[0] <= h < NIGHT_SELL[1]:
+                sell[iid][k].append(mn)
+                evening[iid] += sold or 0
+        if ts >= tonight0:
+            tonight[iid].append(mn)
+        if ts > now - 3 * 86400:
+            sold3[iid] += sold or 0
+            price3[iid].append(mn)
     out = {}
-    for iid, (p0, p1, p2) in lvl.items():
-        cur = current.get(iid)
-        if not cur or cur < REFUGE_MIN_PRICE or iid in skip:
+    for iid, b in buy.items():
+        s = sell.get(iid, {})
+        if any(len(b.get(k, ())) < NIGHT_MIN_OBS[0] or len(s.get(k, ())) < NIGHT_MIN_OBS[1]
+               for k in range(NIGHT_CYCLES)) or not price3[iid]:
             continue
-        lq, an = liq.get(iid), ana.get(iid)
-        if not lq or lq[1] * cur < REFUGE_MIN_GOLD or not an or an[0] > REFUGE_MAX_VOL:
+        price = statistics.median(price3[iid])
+        if price < NIGHT_MIN_PRICE or sold3[iid] / 3 * price < NIGHT_MIN_GOLD:
             continue
-        weeks = (p1 / p0 - 1, p2 / p1 - 1)
-        # chaque semaine : au moins 60 % de la hausse du marché, au plus le double (+5 points) : suivre, pas s'envoler
-        if all(mk[k] - (1 - REFUGE_FOLLOW) * abs(mk[k]) <= weeks[k] <= mk[k] + abs(mk[k]) + REFUGE_OVER
-               for k in (0, 1)):
-            out[iid] = p2 / p0 - 1
-    return out, (1 + mk[0]) * (1 + mk[1]) - 1
+        ev = [statistics.median(s[k]) for k in range(NIGHT_CYCLES)]
+        gains = [ev[k] * AH_CUT / statistics.median(b[k]) - 1 for k in range(NIGHT_CYCLES)]
+        wins, gain = sum(g > 0 for g in gains), statistics.median(gains)
+        if wins < NIGHT_MIN_WINS[kinds[iid]] or gain < NIGHT_MIN_GAIN or evening[iid] / NIGHT_CYCLES < NIGHT_MIN_SALES:
+            continue
+        target = min(statistics.median(ev[:3]), ev[0])
+        if len(tonight[iid]) >= NIGHT_MIN_OBS[1]:  # soirée en cours : un krach du jour compte tout de suite
+            target = min(target, statistics.median(tonight[iid]))
+        out[iid] = (wins, gain, target * AH_CUT / (1 + NIGHT_MARGIN), target, evening[iid] / NIGHT_CYCLES,
+                    kinds[iid])
+    return out
 
 
 # ------------------------------------------------------------------ pénurie (choc d'offre)
@@ -230,7 +288,7 @@ def band_sigma(pts):
 def analyse(con, ah, now, current):
     """Pour chaque objet en vente : (volatilité, référence 48 h, type d'affaire, rapport de stock sur 24 h,
     volatilité de la bande). current = {id: prix min actuel}.
-    La volatilité « 7 jours » (écart au niveau de la semaine) sert aux affaires et aux refuges : elle est
+    La volatilité « 7 jours » (écart au niveau de la semaine) sert aux affaires : elle est
     prudente après un changement de palier (testé : meilleures affaires). La bande grise de la courbe utilise
     band_sigma, qui ne s'emballe pas quand le prix change durablement de niveau."""
     mins, qty = defaultdict(list), defaultdict(list)
@@ -274,6 +332,6 @@ def analyse(con, ah, now, current):
             if old and statistics.median(old) >= 10:
                 ratio = q_now / statistics.median(old)
         bs = band_sigma(pts)
-        out[iid] = (max(0.005, sigma_raw), ref48, kind, ratio,  # volatilité réelle (refuges)
+        out[iid] = (max(0.005, sigma_raw), ref48, kind, ratio,  # volatilité réelle
                     max(0.005, bs) if bs is not None else None)
     return out

@@ -121,11 +121,40 @@ local function dealInfo(e)
   if e[6] and e[6] > 0 and e[1] <= e[6] * DEAL_RATIO then return 1, e[6] end
 end
 
--- refuge contre l'inflation : calculé par l'export (bz/market.py refuges) sur 14 jours de prix. L'objet a SUIVI
--- le marché deux semaines d'affilée (chaque semaine entre 60 % et le double de sa hausse), avec un vrai marché
--- (>= 50 po échangées / jour), >= 10 pa pièce, ni gris / recette / quête / divers. e[16] = sa hausse sur 14 j (‰).
-local function isRefuge(e)
-  return e and e[1] and e[16] ~= nil
+-- nuit-soir : objets souvent moins chers la nuit (21h-5h) qu'en fin d'après-midi (15h-21h), heure de Paris.
+-- Calculé par l'export (bz/market.py night_trades) :
+-- house.night[id] = { cycles gagnants sur 7, gain net médian (‰), prix d'achat max, prix de revente visé, ventes par soir,
+--                    nature : 1 consommable, 2 composant de consommable, 3 autre }
+local NS = { COL = "|cffb48cff", SHARE = 0.1,
+             KINDS = { "Consommables", "Composants de consommables", "Autres objets" } } -- SHARE : part des ventes d'un soir qu'on peut revendre sans casser le prix
+
+function NS.of(id) return house and house.night and house.night[id] end
+
+-- est-ce le moment d'acheter ? (nuit, relevé récent, prix sous le maximum)
+function NS.buyNow(id)
+  local n, e = NS.of(id), entry(id)
+  local h = date("*t").hour
+  return n and e and e[1] and e[1] <= n[3] and (h >= 21 or h < 5) and time() - house.ts < 3 * 3600 or false
+end
+
+function NS.qty(n) return math.max(1, floor(n[5] * NS.SHARE)) end
+
+-- le plan en clair (badge de la fiche)
+function NS.text(n)
+  return format("Gagnant %d jours sur 7 en achetant la nuit (21h-5h) pour revendre entre 15h et 21h : %+.0f %% net en "
+    .. "médiane. Achat max %s, revente visée %s, environ %d unité%s au plus par nuit. Pas vendu à 21h : baisse le prix, "
+    .. "ne garde pas.", n[1], n[2] / 10, money(n[3]), money(n[4]), NS.qty(n), NS.qty(n) > 1 and "s" or "")
+end
+
+function NS.tooltip(tooltip, id)
+  local n = NS.of(id)
+  if not n then return end
+  tooltip:AddLine(" ")
+  tooltip:AddDoubleLine(NS.COL .. "Nuit-soir|r", format("gagnant %d jours sur 7", n[1]), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Acheter (21h-5h) au plus à", GREEN .. money(n[3]) .. "|r", 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Revendre (15h-21h) vers", money(n[4]), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Gain net médian sur 7 jours", format("%+.0f %%", n[2] / 10), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Quantité max conseillée", format("%d  %s(~%s vendus par soir)|r", NS.qty(n), GREY, NS.short(n[5])), 1, 1, 1, 1, 1, 1)
 end
 
 -- ===================================================================== historique (addon à part)
@@ -201,6 +230,8 @@ function HIST.short(n)
   return format("%d", math.floor(n + 0.5))
 end
 
+NS.short = HIST.short
+
 local function parseHistory(h, id)
   local hh = HIST.get(h)
   if hh then return HIST.parse(hh, id) end
@@ -260,7 +291,8 @@ local function initSaved()
     saved.days = saved.days or 7
     saved.favClosed = saved.favClosed or {}   -- catégories de favoris repliées
     saved.dealClosed = saved.dealClosed or {} -- catégories d'affaires repliées
-    saved.refClosed = saved.refClosed or {}   -- catégories de refuges repliées
+    saved.refClosed = nil                     -- ancien onglet Refuges
+    saved.nightClosed = saved.nightClosed or {} -- catégories « nuit-soir » repliées
     saved.flip = saved.flip or {}               -- achats suivis pour la revente (voir « achat-revente »)
   end
   return saved
@@ -1190,21 +1222,39 @@ local function listItems()
     main.count:SetText(n == 0 and GREY .. "Aucun achat suivi : allume « Suivi revente » au-dessus de l'HV.|r"
       or format("%d objet%s · investi %s · si vendu : %s %s", n, n > 1 and "s" or "", money(invested),
                 FL.signed(potGain), FL.pct(potGain, potCost)))
-  elseif tab == "refuge" then
-    local list = {}
-    for id, e in pairs(house.items) do
-      if isRefuge(e) then list[#list + 1] = { id = id, gold = (e[8] or 0) / 10 * e[1], ch = e[16] / 10 } end
+  elseif tab == "night" then
+    local list, now = {}, {}
+    for id, n in pairs(house.night or {}) do
+      local r = { id = id, wins = n[1], gain = n[2],
+                  right = format("%s%s|r %s%+.0f%% %d/7|r", NS.buyNow(id) and GREEN .. "<= " or "<= ", money(n[3]), GREY, n[2] / 10, n[1]) }
+      list[#list + 1] = r
     end
-    -- les plus gros marchés d'abord : on peut y stocker (et revendre) beaucoup sans bouger le prix
-    table.sort(list, function(a, b) return a.gold > b.gold end)
-    local rows = {}
-    for _, r in ipairs(list) do
-      rows[#rows + 1] = { id = r.id, right = priceOf(r.id) .. GREY .. format(" %+.0f %%/14 j|r", r.ch) }
+    -- les plus réguliers d'abord, puis les meilleurs gains
+    table.sort(list, function(a, b)
+      if a.wins ~= b.wins then return a.wins > b.wins end
+      if a.gain ~= b.gain then return a.gain > b.gain end
+      return a.id < b.id
+    end)
+    local rest, closed = {}, initSaved().nightClosed
+    for _, r in ipairs(list) do table.insert(NS.buyNow(r.id) and now or rest, r) end
+    if #now > 0 then -- prix déjà sous le maximum, et c'est la nuit
+      out[1] = { header = "nowClosed", text = format("%s%s À acheter maintenant|r %s(%d)|r", GREEN,
+                                                     closed.nowClosed and "+" or "-", GREY, #now) }
+      if not closed.nowClosed then for _, r in ipairs(now) do out[#out + 1] = r end end
     end
-    addGrouped(out, rows, initSaved().refClosed) -- par type, dans chaque type : les plus gros marchés d'abord
-    main.count:SetText(#list == 0 and GREY .. "Aucun objet n'a suivi le marché deux semaines d'affilée en ce moment.|r"
-      or format("%d refuge%s : ont suivi le marché 2 semaines d'affilée%s", #list, #list > 1 and "s" or "",
-                house.refm and format(" (marché %+.0f %%/14 j)", house.refm) or ""))
+    for kind, label in ipairs(NS.KINDS) do
+      local g = {}
+      for _, r in ipairs(rest) do if NS.of(r.id)[6] == kind then g[#g + 1] = r end end
+      if #g > 0 then
+        local key = "kind" .. kind
+        local shut = closed[key]
+        out[#out + 1] = { header = key, text = format("%s%s %s|r %s(%d)|r", AMBER, shut and "+" or "-", label, GREY, #g) }
+        if not shut then for _, r in ipairs(g) do out[#out + 1] = r end end
+      end
+    end
+    main.count:SetText(not house.night and GREY .. "Données pas encore disponibles : attends la prochaine mise à jour.|r"
+      or #list == 0 and GREY .. "Aucun objet assez régulier en ce moment.|r"
+      or format("%d objet%s · achat 21h-5h, revente 15h-21h", #list, #list > 1 and "s" or ""))
   elseif tab == "deals" then
     -- décrochages : par gain net par unité (après commission)
     local drops, slides, shorts = {}, {}, {}
@@ -1410,11 +1460,10 @@ function selectItem(id, keepRecent)
       .. "et le prix n'a pas encore monté. Test du 11/12 : le prix a couvert la commission 24 h plus tard dans 3 cas sur 4 "
       .. "(perte de plus de 5 %% dans moins d'un cas sur 10). Peu de recul : à confirmer.", e[17], e[18] or 0) }
   end
-  if isRefuge(e) then
-    chips[#chips + 1] = "|cff73a6ffRefuge|r"
-    tips[#tips + 1] = { "|cff73a6ffRefuge|r", format("A suivi le marché deux semaines d'affilée : %+.0f %% en 14 j%s. "
-      .. "Gros marché (au moins 50 po échangées par jour) : garder ce stock protège de l'inflation.", e[16] / 10,
-      house.refm and format(" (marché %+.0f %%)", house.refm) or "") }
+  local ns = NS.of(id)
+  if ns then
+    chips[#chips + 1] = format("%sNuit-soir %d/7|r", NS.COL, ns[1])
+    tips[#tips + 1] = { NS.COL .. "Nuit-soir|r", NS.text(ns) }
   end
   if e and e[14] then
     chips[#chips + 1] = format("%sStock x%.1f / 24 h|r", RED, e[14] / 100)
@@ -1501,7 +1550,7 @@ end
 
 local function toggleGroup(c)
   local s = initSaved()
-  local closed = main.tab == "deals" and s.dealClosed or main.tab == "refuge" and s.refClosed
+  local closed = main.tab == "deals" and s.dealClosed or main.tab == "night" and s.nightClosed
                  or main.tab == "search" and main.searchClosed or s.favClosed
   closed[c] = not closed[c] or nil
   refreshList(true)
@@ -1729,7 +1778,7 @@ local function createMain()
     if key == "UP" then moveCursor(-1) elseif key == "DOWN" then moveCursor(1) end
   end)
   sb:SetScript("OnTabPressed", function()
-    local order = { search = "fav", fav = "deals", deals = "refuge", refuge = "flip", flip = "search" }
+    local order = { search = "fav", fav = "deals", deals = "night", night = "flip", flip = "search" }
     setTab(order[f.tab] or "search")
   end)
 
@@ -1737,7 +1786,7 @@ local function createMain()
     search = button(f, "Recherche", 62, 20, function() setTab("search"); sb:SetFocus() end),
     fav = button(f, STAR .. " Favoris", 60, 20, function() setTab("fav") end),
     deals = button(f, "Affaires", 56, 20, function() setTab("deals") end),
-    refuge = button(f, "Refuges", 56, 20, function() setTab("refuge") end),
+    night = button(f, "Nuit-soir", 56, 20, function() setTab("night") end),
     flip = button(f, "Revente", 56, 20, function() setTab("flip") end),
   }
   for _, b in pairs(f.tabs) do
@@ -1750,8 +1799,8 @@ local function createMain()
   f.tabs.search:SetPoint("TOPLEFT", 14, -70)
   f.tabs.fav:SetPoint("LEFT", f.tabs.search, "RIGHT", 3, 0)
   f.tabs.deals:SetPoint("LEFT", f.tabs.fav, "RIGHT", 3, 0)
-  f.tabs.refuge:SetPoint("LEFT", f.tabs.deals, "RIGHT", 3, 0)
-  f.tabs.flip:SetPoint("LEFT", f.tabs.refuge, "RIGHT", 3, 0)
+  f.tabs.night:SetPoint("LEFT", f.tabs.deals, "RIGHT", 3, 0)
+  f.tabs.flip:SetPoint("LEFT", f.tabs.night, "RIGHT", 3, 0)
   f.tabs.flip:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Achat-revente")
@@ -1762,15 +1811,17 @@ local function createMain()
     GameTooltip:Show()
   end)
   f.tabs.flip:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  f.tabs.refuge:SetScript("OnEnter", function(self)
+  f.tabs.night:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Refuges contre l'inflation")
-    GameTooltip:AddLine("Objets liquides (faciles à revendre) et stables (variations < 6 %), qui ne sont pas en baisse. "
-      .. "Stocker ces objets plutôt que de l'or protège de l'inflation du serveur avec peu de risque.", 1, 1, 1, true)
-    GameTooltip:AddLine(GREY .. "Ce n'est pas une promesse de gain : ils suivent le marché, sans le battre.|r", 1, 1, 1, true)
+    GameTooltip:AddLine("Acheter la nuit, revendre le soir")
+    GameTooltip:AddLine("Objets souvent moins chers entre 21h et 5h qu'entre 15h et 21h (heure de Paris) : gagnants au moins "
+      .. "4 jours sur les 7 derniers, commission de 5 % comprise. Consommables d'abord, puis les composants de leurs recettes.", 1, 1, 1, true)
+    GameTooltip:AddLine("Le prix affiché est le maximum à payer. Répartis ton or sur plusieurs objets sans lien entre eux : "
+      .. "un flacon et ses plantes baissent souvent ensemble.", 1, 1, 1, true)
+    GameTooltip:AddLine(GREY .. "Test du 12 au 18/12 : 3 achats sur 4 gagnants, mais 1 sur 5 a perdu plus de 5 %. Peu de recul : à confirmer.|r", 1, 1, 1, true)
     GameTooltip:Show()
   end)
-  f.tabs.refuge:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  f.tabs.night:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   f.count = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   f.count:SetPoint("TOPLEFT", 16, -98)
@@ -1818,6 +1869,9 @@ local function createMain()
       -- onglet Revente : prix d'achat, seuil de revente et historique (pas dans les infobulles du jeu)
       if f.tab == "flip" and FL.of(self.id) then
         FL.tooltip(GameTooltip, self.id)
+        GameTooltip:Show()
+      elseif f.tab == "night" and NS.of(self.id) then -- onglet Nuit-soir : le plan d'achat et de revente
+        NS.tooltip(GameTooltip, self.id)
         GameTooltip:Show()
       end
     end)
@@ -3101,7 +3155,7 @@ end
 -- /bz                 ouvre / ferme la fenêtre
 -- /bz <texte>         recherche
 -- /bz <lien d'objet>  fiche de l'objet
--- /bz affaires | favoris | statut | farm
+-- /bz affaires | nuit | favoris | statut | farm
 SLASH_BZTERMINAL1 = "/bz"
 SlashCmdList.BZTERMINAL = function(msg)
   msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -3121,8 +3175,8 @@ SlashCmdList.BZTERMINAL = function(msg)
     BZT_Toggle()
   elseif cmd:find("^aff") or cmd == "deals" then
     openMain({ tab = "deals" })
-  elseif cmd:find("^ref") then
-    openMain({ tab = "refuge" })
+  elseif cmd:find("^nuit") then
+    openMain({ tab = "night" })
   elseif cmd:find("^fav") then
     openMain({ tab = "fav" })
   elseif cmd:find("^gain") or cmd:find("^archive") then
