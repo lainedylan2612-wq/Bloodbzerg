@@ -48,6 +48,16 @@ Démo hors ligne : `python demo_seed.py` puis `python server.py --db data/demo.d
 | `addon/BZTerminal/Bloodberg.lua` | Onglet « Bloodberg » dans l'HV du jeu : snipe du jour et de la semaine, vente conseillée (chaque achat et vente demande un clic) |
 | `demo_seed.py` | Données synthétiques pour tester |
 
+## Tester l'addon
+
+Un faux client WoW (Lua 5.1) charge l'addon avec des données figées (`tests/addon/fixture/`), sans lancer le jeu.
+
+```
+python -m pip install --target tests/addon/.deps lupa   # une seule fois
+python tests/addon/run.py                                # tests, à lancer après chaque changement Lua (-v : détail)
+python tests/addon/draw.py                               # images de l'onglet Bloodberg et de l'alerte (demande Pillow)
+```
+
 ## Limites
 
 - **Ventes estimées** : une annonce qui disparaît alors qu'il lui restait LONG ou VERY_LONG est comptée comme vendue. Les annulations sont comptées à tort.

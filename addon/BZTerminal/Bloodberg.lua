@@ -10,7 +10,7 @@ if not (BZ and BZ.money and AHC and AHC.SendSearchQuery) then return end
 local money, GREY, GREEN, RED, AMBER = BZ.money, BZ.GREY, BZ.GREEN, BZ.RED, BZ.AMBER
 local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
 
-local ROWS, ROW_H, BOOK = 16, 24, 8
+local ROWS, ROW_H, BOOK = 16, 24, 6 -- BOOK : lignes visibles des annonces (molette pour la suite)
 local FRESH = 60         -- au-delà (secondes), un prix lu est trop vieux pour mettre en vente
 local TTL_CURRENT, TTL_SELL, TTL_WATCH = 15, 180, 3 -- relecture : objet choisi, sacs, objets surveillés
 local SELL_SHARE = 0.25  -- part des ventes d'une journée qu'on met en vente à la fois
@@ -509,6 +509,7 @@ end
 
 -- unités encore à acheter pour compléter le lot (le stock suivi non revendu compte)
 function B.want(s)
+  if s.manual then return s.qty end
   if s.order then
     local o = B.orders()[s.id]
     return o and o.qty - o.got or 0
@@ -537,7 +538,11 @@ function B.snipe(s, custom)
   local l, want = B.live[s.id], B.want(s)
   if not l or want <= 0 or not B.isOpen(s) or B.gone(s) then return nil end
   local q, total, auction = fill(s, l, want)
-  if q == 0 or not s.order and s.target * BZ.AH_CUT * q - total < MIN_GAIN or not l.commodity and not auction then return nil end
+  if s.manual and not l.commodity then -- l'annonce cliquée, pas la moins chère
+    q = 0
+    for _, a in ipairs(l.asks) do if a.p == s.top and a.q > 0 then q, total, auction = 1, a.p, a.auction end end
+  end
+  if q == 0 or not s.order and not s.manual and s.target * BZ.AH_CUT * q - total < MIN_GAIN or not l.commodity and not auction then return nil end
   local advised = q
   if custom and l.commodity then q, total = fill(s, l, custom) end
   return { id = s.id, q = q, total = total, unit = total / q, target = s.target, top = s.top, why = s.why, signal = s,
@@ -564,10 +569,13 @@ function B.checkAlert()
   if B.buy then return end
   local old, known, list, fresh, seen = B.alert, {}, {}, {}, {}
   for _, a in ipairs(B.alerts or {}) do known[a.id] = a end
-  if BZ.saved().bbAlerts ~= false then
-    for _, s in ipairs(B.signals) do
-      local a = (s.week or s.order or not s.low or BZ.saved().bbAlerts == "all") and not seen[s.id] and B.snipe(s, B.custom[s.id])
-      if a and not B.isMuted(a.id, a.unit) then
+  local watch = { B.manual } -- l'annonce cliquée passe avant tout, même alertes coupées
+  if BZ.saved().bbAlerts ~= false then for _, s in ipairs(B.signals) do watch[#watch + 1] = s end end
+  do
+    for _, s in ipairs(watch) do
+      local a = (s.manual or s.week or s.order or not s.low or BZ.saved().bbAlerts == "all") and not seen[s.id] and B.snipe(s, B.custom[s.id])
+      if s.manual and not a and B.live[s.id] then B.manual = nil end -- plus rien à ce prix
+      if a and (s.manual or not B.isMuted(a.id, a.unit)) then
         seen[a.id] = true -- un objet des deux listes ne donne qu'une alerte
         a.gain = ((a.target or 0) * BZ.AH_CUT - a.unit) * a.q
         local k = known[a.id]
@@ -592,7 +600,9 @@ function B.checkAlert()
   end
   table.sort(list, function(a, b) return a.order < b.order end)
   B.alerts, B.alert = list, nil
-  for i, a in ipairs(list) do if old and a.id == old.id then B.alert, B.alertIdx = a, i end end
+  local show = B.focus or old and old.id
+  B.focus = nil
+  for i, a in ipairs(list) do if a.id == show then B.alert, B.alertIdx = a, i end end
   if not B.alert and #list > 0 then -- celle affichée n'existe plus : on passe à la suivante
     B.alertIdx = max(1, min(B.alertIdx or 1, #list))
     B.alert = list[B.alertIdx]
@@ -600,7 +610,9 @@ function B.checkAlert()
   if old and known[old.id] and (not B.alert or B.alert.id ~= old.id) and not B.isMuted(old.id, old.unit) then
     B.say(GREY .. "Affaire partie :|r " .. BZ.coloredName(old.id))
   end
-  if #fresh > 0 then
+  local ring = false
+  for _, a in ipairs(fresh) do ring = ring or not a.signal.manual end
+  if ring then
     B.sound()
     if FlashClientIcon then FlashClientIcon() end
   end
@@ -637,7 +649,8 @@ function B.ignore()
     if B.buy.commodity then AHC.CancelCommoditiesPurchase() end
     B.buy = nil
   end
-  if B.alert then B.mute(B.alert) end
+  local a = B.alert
+  if a and a.signal.manual then B.manual, B.custom[a.id] = nil, nil elseif a then B.mute(a) end
   B.alert = nil
   B.checkAlert()
 end
@@ -668,7 +681,7 @@ end
 function B.endBuy(ok, text)
   local b = B.buy
   if not b then return end
-  B.buy = nil
+  B.buy, B.manual = nil, nil
   if ok then
     local o = B.fillOrder(b.id, b.q, b.total)
     B.custom[b.id] = nil
@@ -841,7 +854,7 @@ function B.renderAlert()
   local w = B.popup
   local total = b and b.total or a.total
   w.icon.set(a.id)
-  w.title:SetText(GREEN .. (a.signal and a.signal.order and "Bloodberg · ton ordre|r" or a.signal and a.signal.week and "Bloodberg · snipe semaine|r" or "Bloodberg · snipe jour|r"))
+  w.title:SetText(GREEN .. (a.signal and a.signal.manual and "Bloodberg · achat|r" or a.signal and a.signal.order and "Bloodberg · ton ordre|r" or a.signal and a.signal.week and "Bloodberg · snipe semaine|r" or "Bloodberg · snipe jour|r"))
   w.name:SetText(BZ.coloredName(a.id))
   if w.shown ~= a.id then w.shown = a.id; w.qty:ClearFocus() end -- autre alerte : on ne garde pas la saisie en cours
   if not w.qty:HasFocus() and w.qty:GetText() ~= tostring(a.q) then w.qty:SetText(tostring(a.q)) end
@@ -865,6 +878,7 @@ function B.renderAlert()
   elseif GetMoney() < a.total then label, on = "Pas assez d'or", false
   elseif B.age(a.id) > 40 then label, on = "Vérification du prix...", false
   elseif GetTime() < (B.alertHold or 0) then on = false end
+  w.no:SetText(a.signal and a.signal.manual and "Annuler" or "Ignorer")
   w.ok:SetText(label)
   w.ok:SetEnabled(on)
   w:Show()
@@ -950,7 +964,7 @@ function B.viewOf(s) return s.order and "orders" or s.week and "week" or "signal
 function B.item(id) for _, it in ipairs(B.list) do if it.id == id then return it end end end
 
 function B.select(id)
-  B.current, B.edited, B.confirm = id, false, nil
+  B.current, B.edited, B.confirm, B.bookOff = id, false, nil, 0
   B.refresh()
 end
 
@@ -1050,14 +1064,6 @@ function B.failed(text)
 end
 
 -- page d'achat du jeu (ou d'Auctionator, qui s'y accroche)
-function B.openBuy(id)
-  local key = AHC.MakeItemKey(id)
-  if AuctionHouseFrame.SelectBrowseResult and AHC.GetItemKeyInfo(key) then
-    AuctionHouseFrame:SelectBrowseResult({ itemKey = key, minPrice = 0 })
-  end
-end
-
--- ===================================================================== affichage
 
 function B.refresh()
   if not (B.frame and B.frame:IsShown()) then return end
@@ -1142,14 +1148,57 @@ function B.renderList()
                           or format("%d objets · %s · %s", shown, tour, seen)) .. "|r")
 end
 
-function B.bookText(asks, top)
-  local lines = {}
-  for i = 1, min(BOOK, asks and #asks or 0) do
-    local a = asks[i]
-    lines[i] = format("%s  %sx %d|r%s", money(a.p), top and a.p <= top and GREEN or GREY, a.q + a.mine,
-                      a.mine > 0 and AMBER .. "  dont " .. a.mine .. " à toi|r" or "")
+-- annonces de l'objet choisi, de la moins chère à la plus chère ; un clic sur une ligne prépare l'achat
+function B.renderBook(l, top, best)
+  local f, asks = B.frame, l and l.asks or {}
+  B.bookOff = max(0, min(B.bookOff or 0, #asks - BOOK))
+  f.book:SetText(#asks > 0 and "" or not l and best and money(best)
+                 or GREY .. (l and "Aucune annonce." or "Lecture en cours...") .. "|r")
+  for i, r in ipairs(f.bookRows) do
+    local a = asks[B.bookOff + i]
+    r.ask = a
+    r:SetShown(a and true or false)
+    if a then
+      r.price:SetText(money(a.p))
+      r.qty:SetText(format("%sx %s|r%s", top and a.p <= top and GREEN or GREY, BZ.HIST.short(a.q + a.mine),
+                           a.mine > 0 and AMBER .. " (à toi)|r" or ""))
+    end
   end
-  return #lines > 0 and table.concat(lines, "\n") or GREY .. (asks and "Aucune annonce." or "Lecture en cours...") .. "|r"
+  local more = #asks > BOOK
+  f.bookBar:SetShown(more)
+  if more then
+    local h = BOOK * 12
+    local size = max(8, h * BOOK / #asks)
+    f.bookBar:SetHeight(size)
+    f.bookBar:ClearAllPoints()
+    f.bookBar:SetPoint("TOPRIGHT", f.bookHost, "TOPRIGHT", 0, -(h - size) * B.bookOff / (#asks - BOOK))
+  end
+end
+
+-- unités des autres jusqu'à ce prix compris, et leur coût
+function B.upTo(asks, price)
+  local q, total = 0, 0
+  for _, a in ipairs(asks) do
+    if a.p > price then break end
+    q, total = q + a.q, total + a.q * a.p
+  end
+  return q, total
+end
+
+-- clic sur une annonce : la fenêtre d'achat s'ouvre, la quantité reste modifiable et rien n'est acheté sans « Acheter ».
+-- Objets empilables : l'HV sert toujours les moins chers d'abord, donc tout jusqu'à ce prix. Sinon : cette annonce-là.
+function B.buyLine(ask)
+  local id = B.current
+  local l = id and B.live[id]
+  if not (l and ask) or B.buy or B.view == "sell" then return end
+  if ask.q <= 0 then return B.say(AMBER .. "Cette annonce est à toi.|r") end
+  local q = l.commodity and min(99999, (B.upTo(l.asks, ask.p))) or 1
+  B.custom[id] = nil
+  B.manual = { id = id, manual = true, top = ask.p, target = B.resale(id), qty = q,
+               why = l.commodity and format("Tout ce qui est à %s ou moins. Change la quantité si besoin.", money(ask.p))
+                     or "Cette annonce seulement." }
+  B.focus = id
+  B.checkAlert()
 end
 
 -- courbe de l'objet choisi ; redessinée seulement si l'objet, la période ou les données changent
@@ -1177,7 +1226,6 @@ function B.renderDetail()
   if ordering and id and (not it or it.pick) then it = { id = id, draft = true, n = B.live[id] and 0 } end
   for _, w in ipairs(f.orderOnly) do w:SetShown(it and ordering or false) end
   for _, w in ipairs(f.sellOnly) do w:SetShown(it and B.view == "sell" or false) end
-  f.buy:SetShown(it and B.view ~= "sell" and not ordering or false)
   f.toOrder:SetShown(it and B.view ~= "sell" and not ordering or false)
   f.start:SetShown(not it and B.view == "sell" and #B.list > 0)
   for _, w in ipairs(f.itemOnly) do w:SetShown(it and true or false) end
@@ -1192,13 +1240,14 @@ function B.renderDetail()
                   .. "Vendredi, n'achète pas encore : ça continue en général de baisser. Alertes le samedi seulement."
                   or "Laisse cet onglet ouvert : tout est relu en boucle, et une alerte sonne dès qu'il y a une affaire.")
     f.facts:SetText("")
+    B.renderBook({ asks = {} })
     f.book:SetText("")
     return
   end
   f.icon.set(id)
   f.name:SetText(BZ.coloredName(id))
   local l, e = B.live[id], BZ.entry(id) or {}
-  f.book:SetText(not l and it.best and money(it.best) or B.bookText(l and l.asks, it.top))
+  B.renderBook(l, it.top, it.best)
   local facts = { "Prix habituel : " .. money(e[6]), "Ventes par jour : " .. (e[8] and BZ.HIST.short(e[8] / 10) or GREY .. "inconnu|r") }
   if ordering then return B.renderOrder(it, facts) end
   if B.view ~= "sell" then
@@ -1209,7 +1258,7 @@ function B.renderDetail()
                       or GREY .. (it.n > 0 and "Gain trop petit pour se déranger" or it.best and "Trop cher pour l'instant" or "Pas en vente") .. "|r")
     facts[#facts + 1] = "Acheter au plus à : " .. GREEN .. money(it.top) .. "|r"
     facts[#facts + 1] = "Revente visée : " .. money(it.target)
-    if it.best then facts[#facts + 1] = B.level(id, it.best) end
+    if it.best then facts[#facts + 1] = (B.level(id, it.best):gsub("habituel ", "")) end
     facts[#facts + 1] = format("Lot conseillé : %d  %s(en stock : %d)|r", it.qty, GREY, it.qty - B.want(it))
     f.facts:SetText(table.concat(facts, "\n"))
     return
@@ -1508,20 +1557,56 @@ function B.create()
     return t
   end
   local r1 = rule(-163)
-  local h1 = text("GameFontNormalSmall", 150, nil, "TOPLEFT", X, -169)
+  local h1 = text("GameFontNormalSmall", 150, nil, "TOPLEFT", X + 152, -169)
   h1:SetText("Repères")
-  local h2 = text("GameFontNormalSmall", 150, nil, "TOPLEFT", X + 196, -169)
+  local h2 = text("GameFontNormalSmall", 150, nil, "TOPLEFT", X, -169)
   h2:SetText("En vente maintenant")
-  f.facts = text("GameFontHighlightSmall", 190, 98, "TOPLEFT", X, -184)
-  f.book = text("GameFontHighlightSmall", 140, 98, "TOPLEFT", X + 196, -184)
+  f.facts = text("GameFontHighlightSmall", 184, 98, "TOPLEFT", X + 152, -184)
+  f.book = text("GameFontHighlightSmall", 140, 60, "TOPLEFT", X, -184)
+  f.bookHost = CreateFrame("Frame", nil, f)
+  f.bookHost:SetSize(144, BOOK * 12)
+  f.bookHost:SetPoint("TOPLEFT", X, -183)
+  f.bookHost:EnableMouseWheel(true)
+  f.bookHost:SetScript("OnMouseWheel", function(_, d)
+    B.bookOff = (B.bookOff or 0) - d * 3
+    B.renderDetail()
+  end)
+  f.bookBar = B.panel(f.bookHost, 1, 0.63, 0.16, 0.6, 4)
+  f.bookBar:SetSize(3, 10)
+  f.bookRows = {}
+  for i = 1, BOOK do
+    local r = CreateFrame("Button", nil, f.bookHost)
+    r:SetSize(138, 12)
+    r:SetPoint("TOPLEFT", 0, -(i - 1) * 12)
+    local hl = r:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetAllPoints()
+    hl:SetColorTexture(1, 0.63, 0.16, 0.25)
+    r.price = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.price:SetPoint("LEFT", 0, 0)
+    r.qty = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.qty:SetPoint("RIGHT", -2, 0)
+    r:SetScript("OnClick", function(self) B.buyLine(self.ask) end)
+    r:SetScript("OnEnter", function(self)
+      local a, l = self.ask, B.current and B.live[B.current]
+      if not (a and l) or B.view == "sell" then return end
+      GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+      GameTooltip:AddLine(a.q <= 0 and "Ton annonce" or "Cliquer pour acheter")
+      if l.commodity and a.q > 0 then
+        local q, total = B.upTo(l.asks, a.p)
+        GameTooltip:AddDoubleLine(format("%d unités jusqu'à ce prix", q), money(total), 1, 1, 1, 1, 1, 1)
+        GameTooltip:AddLine("L'HV sert toujours les moins chers d'abord. Quantité modifiable avant de valider.", 0.6, 0.6, 0.6, true)
+      end
+      GameTooltip:Show()
+    end)
+    r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    f.bookRows[i] = r
+  end
   local r2 = rule(-286)
   f.itemOnly = { f.icon, r1, r2, h1, h2 }
   f.start = BZ.button(f, "Commencer", 160, 26, function() B.skipped = nil; B.say(""); B.next() end)
   f.start:SetPoint("TOPLEFT", X, -160)
-  f.buy = BZ.button(f, "Ouvrir la page d'achat", 170, 22, function() if B.current then B.openBuy(B.current) end end)
-  f.buy:SetPoint("TOPLEFT", X, -258) -- au-dessus de la ligne, sous « Repères »
   f.toOrder = BZ.button(f, "Créer un ordre", 150, 22, function() if B.current then B.openOrder(B.current) end end)
-  f.toOrder:SetPoint("LEFT", f.buy, "RIGHT", 6, 0)
+  f.toOrder:SetPoint("TOPLEFT", X, -260) -- au-dessus de la ligne
 
   -- saisie d'un ordre, à la même place
   local function typed(_, user) if user then B.edited, B.confirm = true, nil; B.renderDetail() end end
@@ -1603,7 +1688,7 @@ function B.create()
     B.refresh()
   end)
   f:SetScript("OnHide", function() -- plus de relecture : une alerte ne serait plus à jour
-    B.pending, B.alert, B.alerts = nil, nil, nil
+    B.pending, B.alert, B.alerts, B.manual = nil, nil, nil, nil
     if B.buy and not B.buy.sent and B.buy.commodity then B.endBuy(false, "") end
     B.alert, B.alerts = nil, nil
     if not B.buy then B.renderAlert() end

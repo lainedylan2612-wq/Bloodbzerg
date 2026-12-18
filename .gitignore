@@ -3,3 +3,4 @@ data/
 __pycache__/
 site/
 launcher.json
+tests/addon/.deps/
