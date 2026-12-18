@@ -59,6 +59,16 @@ local function pickHouse()
   return first
 end
 
+-- prix max d'achat du motif nuit/jour : jamais plus de 1,25 fois le prix habituel (médiane des 7 derniers jours), pour ne pas
+-- acheter au sommet d'une hausse. Rejoué du 12 au 18/12/2026 : 75 -> 79 % de gagnants, pertes de plus de 5 % : 19 -> 16 %.
+local function capNight(h)
+  for id, n in pairs(h and h.night or {}) do
+    local e = h.items[id]
+    if e and e[6] and e[6] > 0 then n[3] = math.min(n[3], floor(e[6] * 1.25)) end
+  end
+  return h
+end
+
 local function getHouse()
   house = house or pickHouse()
   return house
@@ -459,9 +469,16 @@ end
 
 local hoverID -- objet de l'infobulle survolée (pour Alt+clic n'importe où, y compris dans l'HV)
 
+-- HV ouvert : les infobulles de tes objets suivis montrent aussi le prix d'achat et le seuil de revente
+function FL.inAH() return AuctionHouseFrame and AuctionHouseFrame:IsShown() or false end
+
 local function onItemTooltip(tooltip, id)
   if tooltip == GameTooltip then hoverID = id end
   addPrices(tooltip, id)
+  if id and tooltip == GameTooltip and FL.inAH() and FL.of(id) then
+    FL.tooltip(tooltip, id)
+    tooltip:Show()
+  end
 end
 
 if TooltipDataProcessor and Enum and Enum.TooltipDataType then
@@ -1972,10 +1989,12 @@ local function createMain()
     row:SetScript("OnEnter", function(self)
       if not self.id then return end
       showItemTooltip(self, self.id)
-      -- onglet Revente : prix d'achat, seuil de revente et historique (pas dans les infobulles du jeu)
+      -- onglet Revente : prix d'achat, seuil de revente et historique (HV ouvert : déjà dans l'infobulle)
       if f.tab == "flip" and FL.of(self.id) then
-        FL.tooltip(GameTooltip, self.id)
-        GameTooltip:Show()
+        if not FL.inAH() then
+          FL.tooltip(GameTooltip, self.id)
+          GameTooltip:Show()
+        end
       elseif self.week and f.tab == "night" then -- groupe « En test »
         NS.weekTooltip(GameTooltip, self.id)
         GameTooltip:Show()
@@ -3339,7 +3358,7 @@ local pendingNames = false
 ev:SetScript("OnEvent", function(_, event)
   if event == "PLAYER_LOGIN" then
     initSaved()
-    house = pickHouse()
+    house = capNight(pickHouse())
     status()
   elseif main and main:IsShown() and not pendingNames then
     -- un nom d'objet vient d'arriver du serveur : on rafraîchit la liste (au plus 2 fois par seconde)
