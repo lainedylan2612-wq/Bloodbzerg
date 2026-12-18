@@ -100,7 +100,7 @@ def lua_str(s):
 ADDON_HISTORY_DAYS = 730
 # finesse de la courbe selon l'âge du point : plus on remonte, plus les points sont espacés.
 # L'historique est dans un addon à part (BZTerminal_History), chargé à la première ouverture d'un graphique :
-# il ne ralentit pas la connexion, d'où le point par heure (la base garde les relevés horaires 14 jours).
+# il ne ralentit pas la connexion, d'où le point par heure (la base garde les relevés horaires 21 jours).
 ADDON_STEPS = ((14, 3600),           # 14 derniers jours : un point par heure
                (30, 6 * 3600),       # jusqu'à 30 jours : un point toutes les 6 h
                (90, 86400),          # jusqu'à 90 jours : un point par jour

@@ -206,27 +206,34 @@ def night_trades(con, ah, now):
 
 
 # ------------------------------------------------------------------ onglet Trading, groupe « En test »
-# Consommables et composants achetés le week-end (samedi-dimanche), revendus le mercredi-jeudi (reset raid EU : mercredi).
-# Mesure du 18/12/2026 : 3 semaines seulement, chacune avec une autre explication possible (inflation, ouverture des
-# raids, rebond après hotfix). Aucun test à l'aveugle possible pour l'instant : À REVÉRIFIER, d'où « En test ».
-WEEK_CYCLES = 3
-WEEK_MIN_GAIN = 0.03             # gain net de CHACUN des 3 derniers cycles
-WEEK_MAX = 20                    # les plus gros marchés seulement
+# Rythme hebdomadaire : consommables et composants achetés le samedi (creux), revendus le mardi-mercredi (raids EU).
+# Test du 18/12/2026, objets choisis sur 2 semaines et jugés sur la 3e : +17 % net en médiane et 72 % de gagnants pour
+# les consommables, +9 % et 62 % pour les composants. Acheter le vendredi ou revendre le vendredi : perdant. Choisir des
+# jours différents pour chaque objet : perdant aussi (-6 %), d'où un seul rythme pour tous.
+# 3 semaines de recul seulement : À REVÉRIFIER, d'où « En test ».
+WEEK_CYCLES = 3                  # cycles regardés ; ceux trop peu relevés sont ignorés
+WEEK_MIN_CYCLES = 2
+WEEK_MIN_OBS = 8                 # relevés minimum à l'achat et à la revente (les vieux jours n'en gardent qu'un)
+WEEK_MIN_GAIN = 0.03             # gain net de CHACUN des cycles
+WEEK_MAX = 80                    # les plus gros marchés seulement
+WEEK_BUY, WEEK_SELL = (0,), (3, 4)  # jours comptés depuis le samedi
+WEEK_MARGIN = 0.05               # marge nette minimum au prix d'achat max
 
 
 def week_trades(con, ah, now):
     """{id: (gain net médian, gain net du moins bon cycle, prix d'achat max, revente visée, ventes par jour)}.
-    Prix max = niveau des dernières 24 h ; revente visée = ce niveau x la hausse du moins bon des 3 cycles."""
+    Revente visée = niveau des 12 dernières heures x la hausse du moins bon des cycles, sans dépasser le dernier
+    mardi-mercredi ; prix max = ce niveau, ou moins s'il ne laisse pas la marge minimum."""
     day, cycles = datetime.fromtimestamp(now, TZ).date(), []
     sat = day - timedelta(days=(day.weekday() - 5) % 7)
     while len(cycles) < WEEK_CYCLES:
-        if _ts(sat + timedelta(days=6)) <= now:  # jeudi terminé
+        if _ts(sat + timedelta(days=WEEK_SELL[-1] + 1)) <= now:  # mercredi terminé
             cycles.append(sat)
         sat -= timedelta(days=7)
     kinds = {i for i, k in night_items(con).items() if k in (1, 2)}
     slot = {}
     for k, s in enumerate(cycles):
-        for d, side in ((0, 0), (1, 0), (4, 1), (5, 1)):
+        for d, side in [(d, 0) for d in WEEK_BUY] + [(d, 1) for d in WEEK_SELL]:
             slot[s + timedelta(days=d)] = (k, side, d)
     prices = defaultdict(lambda: defaultdict(list))  # objet -> (cycle, achat/vente, jour) -> prix min
     recent, sold = defaultdict(list), defaultdict(int)
@@ -240,22 +247,25 @@ def week_trades(con, ah, now):
                                          WHERE ah_key=? AND ts>? AND ts<=? AND min_unit>0""", (ah, now - 7 * 86400, now)):
         if iid in kinds:
             sold[iid] += s or 0
-            if ts > now - 86400:
+            if ts > now - 12 * 3600:
                 recent[iid].append(mn)
     out = {}
     for iid, p in prices.items():
         if not recent[iid]:
             continue
-        ratios = []
+        ratios, last = [], None
         for k in range(WEEK_CYCLES):
-            buy, sell = ([statistics.median(v) for (c, sd, _), v in p.items() if c == k and sd == side] for side in (0, 1))
-            if buy and sell:
+            buy, sell = ([x for (c, sd, _), v in p.items() if c == k and sd == side for x in v] for side in (0, 1))
+            if min(len(buy), len(sell)) >= WEEK_MIN_OBS:
                 ratios.append(statistics.median(sell) / statistics.median(buy))
+                last = last or statistics.median(sell)  # cycle le plus récent d'abord
         ref, per_day = statistics.median(recent[iid]), sold[iid] / 7
-        if (len(ratios) < WEEK_CYCLES or min(ratios) * AH_CUT - 1 < WEEK_MIN_GAIN
+        if (len(ratios) < WEEK_MIN_CYCLES or min(ratios) * AH_CUT - 1 < WEEK_MIN_GAIN
                 or ref < NIGHT_MIN_PRICE or per_day * ref < NIGHT_MIN_GOLD):
             continue
-        out[iid] = (statistics.median(ratios) * AH_CUT - 1, min(ratios) * AH_CUT - 1, ref, ref * min(ratios), per_day)
+        target = min(ref * min(ratios), last)
+        out[iid] = (statistics.median(ratios) * AH_CUT - 1, min(ratios) * AH_CUT - 1,
+                    min(ref, target * AH_CUT / (1 + WEEK_MARGIN)), target, per_day)
     top = sorted(out, key=lambda i: -out[i][2] * out[i][4])[:WEEK_MAX]
     return {i: out[i] for i in top}
 

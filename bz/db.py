@@ -139,7 +139,7 @@ def ingest(con, ah_key, ts, auctions, last_modified=None):
     return {"auctions": len(cur), "items": len(count), "sold_est": sum(sold.values())}
 
 
-def compact(con, keep_hourly_days=14):
+def compact(con, keep_hourly_days=21):
     """Au-delà de `keep_hourly_days`, ne garde qu'un point par objet et par jour
     (le dernier de la journée, avec les ventes estimées de la journée cumulées)."""
     cur = con.execute("SELECT MAX(ts) FROM item_stats").fetchone()[0]

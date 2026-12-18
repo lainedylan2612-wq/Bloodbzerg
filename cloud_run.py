@@ -33,7 +33,7 @@ def main():
         for key in (src.key(ah) for ah in src.houses):
             update_profiles(con, key, log)
             update_market(con, key, log)
-        removed = compact(con, keep_hourly_days=int(os.environ.get("BZ_KEEP_HOURLY_DAYS", "14")))
+        removed = compact(con, keep_hourly_days=int(os.environ.get("BZ_KEEP_HOURLY_DAYS", "21")))
         if removed:
             log(f"Compaction : {removed} points horaires anciens regroupés par jour")
             con.execute("VACUUM")

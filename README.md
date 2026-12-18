@@ -45,6 +45,7 @@ Démo hors ligne : `python demo_seed.py` puis `python server.py --db data/demo.d
 | `server.py` | API JSON + interface |
 | `static/index.html` | Interface (tableau, graphiques, carnet d'ordres) |
 | `recipes.py` | Recettes du jeu -> `bz/recipes.json` (onglet Trading) ; à relancer après un patch qui en ajoute |
+| `addon/BZTerminal/Bloodberg.lua` | Onglet « Bloodberg » dans l'HV du jeu : snipe du jour et de la semaine, vente conseillée (chaque achat et vente demande un clic) |
 | `demo_seed.py` | Données synthétiques pour tester |
 
 ## Limites

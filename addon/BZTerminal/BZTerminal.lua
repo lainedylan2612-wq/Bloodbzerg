@@ -146,8 +146,8 @@ function NS.text(n)
     .. "ne garde pas.", n[1], n[2] / 10, money(n[3]), money(n[4]), NS.qty(n), NS.qty(n) > 1 and "s" or "")
 end
 
--- groupe « En test » : achat le week-end, revente mercredi-jeudi (bz/market.py week_trades) :
--- house.week[id] = { gain net médian (‰), gain du moins bon des 3 cycles (‰), prix d'achat max, revente visée, ventes par jour }
+-- groupe « En test » : achat le samedi, revente mardi-mercredi (bz/market.py week_trades) :
+-- house.week[id] = { gain net médian (‰), gain de la moins bonne semaine (‰), prix d'achat max, revente visée, ventes par jour }
 function NS.week(id) return house and house.week and house.week[id] end
 
 function NS.weekTooltip(tooltip, id)
@@ -155,9 +155,9 @@ function NS.weekTooltip(tooltip, id)
   if not n then return end
   local q = math.max(1, floor(n[5] * 0.05))
   tooltip:AddLine(" ")
-  tooltip:AddDoubleLine(NS.COL .. "En test : week-end > mercredi|r", "3 semaines de recul", 1, 1, 1, 1, 1, 1)
-  tooltip:AddDoubleLine("Acheter (samedi-dimanche) au plus à", GREEN .. money(n[3]) .. "|r", 1, 1, 1, 1, 1, 1)
-  tooltip:AddDoubleLine("Revendre (mercredi-jeudi) vers", money(n[4]), 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine(NS.COL .. "En test : samedi > mercredi|r", "2-3 semaines de recul", 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Acheter (samedi) au plus à", GREEN .. money(n[3]) .. "|r", 1, 1, 1, 1, 1, 1)
+  tooltip:AddDoubleLine("Revendre (lundi à mercredi) vers", money(n[4]), 1, 1, 1, 1, 1, 1)
   tooltip:AddDoubleLine("Gain net : moins bonne semaine / médiane", format("%+.0f %% / %+.0f %%", n[2] / 10, n[1] / 10), 1, 1, 1, 1, 1, 1)
   tooltip:AddDoubleLine("Quantité max conseillée", format("%d  %s(~%s vendus par jour)|r", q, GREY, NS.short(n[5])), 1, 1, 1, 1, 1, 1)
   tooltip:AddLine(GREY .. "Prix recalculés à chaque scan. Motif pas encore confirmé : petites quantités.|r", 1, 1, 1, true)
@@ -540,6 +540,10 @@ local function hidePool(ch, pool)
   for _, o in ipairs(ch[pool]) do o:Hide() end
 end
 
+-- défilement dans le passé (vues 48 h et 7 j) : on ne remonte pas plus loin que là où la courbe reste lisible
+-- (un point par heure sur 14 jours, puis un toutes les 6 h jusqu'à 30 jours : voir ADDON_STEPS dans export.py)
+HIST.REACH = { [2] = 14, [7] = 30 } -- durée affichée -> âge maximum, en jours
+
 local function createChart(parent, w, h)
   local ch = { w = w, h = h, lines = {}, raw = {}, fills = {}, vgrid = {}, vlabels = {}, ylabels = {}, axis = {}, bars = {} }
   -- conteneur pour tout masquer d'un coup (courbe + étiquettes hors du cadre)
@@ -643,13 +647,48 @@ local function createChart(parent, w, h)
   end
   ch.showPoint = showPoint
 
+  -- défilement : glisser la courbe, ou molette (vers le haut = plus ancien)
+  ch.back, ch.maxBack = 0, 0 -- recul actuel et recul possible, en secondes
+  local function scrollTo(back)
+    back = math.max(0, math.min(ch.maxBack, floor(back / 3600 + 0.5) * 3600))
+    if back == ch.back then return end
+    ch.back = back
+    ch.redraw()
+  end
+  ch.scrollTo = scrollTo
+  local function cursorX() return GetCursorPosition() / c:GetEffectiveScale() end
+  c:SetScript("OnMouseDown", function(_, btn)
+    if btn == "LeftButton" and ch.maxBack > 0 then ch.drag = { x = cursorX(), back = ch.back, t = 0 } end
+  end)
+  c:SetScript("OnMouseUp", function() ch.drag = nil end)
+  c:SetScript("OnHide", function() ch.drag = nil end)
+  c:SetScript("OnMouseWheel", function(_, delta)
+    scrollTo(ch.back + delta * (ch.days == 2 and 6 or 24) * 3600)
+  end)
+  local home = CreateFrame("Button", nil, c, "UIPanelButtonTemplate")
+  home:SetSize(88, 18)
+  home:SetPoint("TOPRIGHT", -2, -2)
+  home:SetText("Maintenant")
+  home:SetScript("OnClick", function() scrollTo(0) end)
+  home:Hide()
+  ch.home = home
+
   c:SetScript("OnUpdate", function(self)
+    local drag = ch.drag
+    if drag then
+      if not IsMouseButtonDown("LeftButton") then
+        ch.drag = nil -- relâché hors du graphique
+      elseif GetTime() - drag.t >= 0.04 then -- 25 dessins par seconde au plus, et seulement si la vue a bougé
+        drag.t = GetTime()
+        scrollTo(drag.back + (cursorX() - drag.x) / w * ch.days * 86400)
+      end
+    end
     local view = ch.view
     if not view or #view < 2 or not self:GetLeft() then return end
     if not self:IsMouseOver() then
       if ch.cursor:IsShown() then
         ch.cursor:Hide()
-        showPoint(view[#view], true)
+        showPoint(view[#view], ch.back == 0)
       end
       return
     end
@@ -852,17 +891,30 @@ function HIST.drawLine(ch, pool, path, thickness, alpha)
   end
 end
 
--- dessine les `days` derniers jours ; renvoie la variation du prix min sur la période
-local function renderChart(ch, pts, days, sigma)
+-- dessine les `days` derniers jours (moins le recul choisi en défilant) ; renvoie la variation du prix min sur la période
+local renderChart
+function renderChart(ch, pts, days, sigma)
+  local first, last = pts and pts[1], pts and pts[#pts]
+  local key = last and table.concat({ days, #pts, first.t, first.min, last.t, last.min }, ":")
+  if ch.key0 ~= key then ch.key0, ch.back, ch.drag = key, 0, nil end -- autre objet, autre durée ou nouvelles données
+  local reach = first and HIST.REACH[days]
+  ch.days = days
+  ch.maxBack = reach and math.max(0, floor((math.min(reach * 86400, house.ts - first.t) - days * 86400) / 3600) * 3600) or 0
+  ch.back = math.min(ch.back, ch.maxBack)
+  ch.redraw = function() renderChart(ch, pts, days, sigma) end
+  ch.frame:EnableMouse(ch.maxBack > 0)
+  ch.frame:EnableMouseWheel(ch.maxBack > 0)
+  ch.home:SetShown(ch.back > 0)
   -- days = 0 : tout l'historique
   hidePool(ch, "lines"); hidePool(ch, "raw"); hidePool(ch, "fills"); hidePool(ch, "vgrid"); hidePool(ch, "vlabels"); hidePool(ch, "bars")
   ch.stockMax:Hide()
   ch.cursor:Hide()
   ch.dot:Hide()
   ch.hideBand()
-  local view, tmin = {}, days > 0 and house.ts - days * 86400 or -math.huge
+  local tmax = house.ts - ch.back
+  local view, tmin = {}, days > 0 and tmax - days * 86400 or -math.huge
   for _, p in ipairs(pts or {}) do
-    if p.t >= tmin then view[#view + 1] = p end
+    if p.t >= tmin and (ch.back == 0 or p.t <= tmax) then view[#view + 1] = p end
   end
   if #view >= 2 then view = HIST.group(view, ch.w) end
   ch.view = view
@@ -870,7 +922,7 @@ local function renderChart(ch, pts, days, sigma)
   for _, w in ipairs(ch.axis) do w:SetShown(ok) end
   if not ok then
     ch.info:SetText("")
-    ch.empty:SetText(#(pts or {}) >= 2 and ("Pas assez de points sur " .. days .. " jours.")
+    ch.empty:SetText(#(pts or {}) >= 2 and (ch.back > 0 and "Pas assez de relevés à ces dates." or "Pas assez de points sur " .. days .. " jours.")
                      or (not pts and HIST.problem()) or "Pas encore d'historique pour cet objet.")
     ch.empty:Show()
     return nil
@@ -896,6 +948,7 @@ local function renderChart(ch, pts, days, sigma)
   if pad == 0 then pad = math.max(1, hi * 0.1) end
   lo, hi = math.max(0, lo - pad), hi + pad
   local t0, t1 = view[1].t, view[#view].t
+  if ch.back > 0 then t0, t1 = tmin, tmax end -- échelle fixe : la courbe glisse sans s'étirer
   ch.sx = function(t) return (t - t0) / (t1 - t0) * ch.w end
   ch.sy = function(v) return (v - lo) / (hi - lo) * ch.h end
 
@@ -964,7 +1017,7 @@ local function renderChart(ch, pts, days, sigma)
       l:SetPoint("CENTER", ch.frame, "BOTTOMLEFT", ch.sx(view[i].t), ch.sy(view[i].min))
     end
   end
-  ch.showPoint(view[#view], true)
+  ch.showPoint(view[#view], ch.back == 0)
   return (view[#view].min / view[1].min - 1) * 100
 end
 
@@ -1298,7 +1351,7 @@ local function listItems()
     end
     if #week > 0 then
       table.sort(week, function(a, b) if a.worst ~= b.worst then return a.worst > b.worst end return a.id < b.id end)
-      out[#out + 1] = { header = "weekClosed", text = format("%s%s En test : week-end > mercredi|r %s(%d)|r", NS.COL,
+      out[#out + 1] = { header = "weekClosed", text = format("%s%s En test : samedi > mercredi|r %s(%d)|r", NS.COL,
                                                              closed.weekClosed and "+" or "-", GREY, #week) }
       if not closed.weekClosed then for _, r in ipairs(week) do out[#out + 1] = r end end
     end
@@ -1869,8 +1922,8 @@ local function createMain()
       .. "4 jours sur les 7 derniers, commission de 5 % comprise. Consommables d'abord, puis les composants de leurs recettes.", 1, 1, 1, true)
     GameTooltip:AddLine("Le prix affiché est le maximum à payer. Répartis ton or sur plusieurs objets sans lien entre eux : "
       .. "un flacon et ses plantes baissent souvent ensemble.", 1, 1, 1, true)
-    GameTooltip:AddLine(NS.COL .. "En test|r (en bas) : acheter le week-end, revendre mercredi-jeudi. Le % est celui de la "
-      .. "moins bonne des 3 dernières semaines.", 1, 1, 1, true)
+    GameTooltip:AddLine(NS.COL .. "En test|r (en bas) : acheter le samedi, revendre avant mercredi soir. Le % est celui de la "
+      .. "moins bonne des dernières semaines.", 1, 1, 1, true)
     GameTooltip:AddLine(GREY .. "Test du 12 au 18/12 : 3 achats sur 4 gagnants, mais 1 sur 5 a perdu plus de 5 %. Peu de recul : à confirmer.|r", 1, 1, 1, true)
     GameTooltip:Show()
   end)
@@ -3250,6 +3303,11 @@ SlashCmdList.BZTERMINAL = function(msg)
   elseif cmd == "diag" then
     diag = not diag
     print(TITLE .. " diag " .. (diag and "activé : survole des objets puis refais /bz diag pour arrêter" or "désactivé"))
+  elseif cmd:find("^son") then -- son de l'alerte snipe : /bz son <numéro>, /bz son pour l'écouter
+    local bb = select(2, pcall(function() return BZTerminalBloodberg and BZTerminalBloodberg.bloodberg end))
+    local n = tonumber(cmd:match("(%d+)"))
+    if n then initSaved().bbSound = n end
+    if type(bb) == "table" then bb.sound() else print(TITLE .. " : ouvre d'abord l'hôtel des ventes pour écouter le son.") end
   elseif cmd:find("^auto") then
     local n = tonumber(cmd:match("(%d+)"))
     if n then initSaved().autoPeriod = math.max(2, n) end
@@ -3259,6 +3317,18 @@ SlashCmdList.BZTERMINAL = function(msg)
     status()
   else
     openMain({ text = msg, focus = true })
+  end
+end
+
+-- partagé avec Bloodberg.lua (onglet de l'hôtel des ventes)
+do
+  local BZ = select(2, ...)
+  if BZ then
+    for k, v in pairs({ money = money, GREY = GREY, GREEN = GREEN, RED = RED, AMBER = AMBER, AH_CUT = AH_CUT, NS = NS, FL = FL,
+                        HIST = HIST, entry = entry, getHouse = getHouse, getInfo = getInfo, dealInfo = dealInfo, classOf = classOf,
+                        coloredName = coloredName, itemIcon = itemIcon, ageText = ageText, button = button, saved = initSaved,
+                        showItemTooltip = showItemTooltip, track = track, altOpen = altOpen,
+                        createChart = createChart, renderChart = renderChart, parseHistory = parseHistory, bandSigma = bandSigma }) do BZ[k] = v end
   end
 end
 
